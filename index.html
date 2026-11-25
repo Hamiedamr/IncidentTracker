@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Incident Triage and Log Forensics Console</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel-alt: #1c222b;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --badge-bg: #21262d;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--badge-bg);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .pill.ok {
+      color: var(--ok);
+      border-color: rgba(63, 185, 80, 0.4);
+    }
+
+    .pill.err {
+      color: var(--err);
+      border-color: rgba(248, 81, 73, 0.4);
+    }
+
+    .pill.warn {
+      color: var(--warn);
+      border-color: rgba(210, 153, 34, 0.4);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    input[type="text"],
+    textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 0.85rem;
+    }
+
+    input[type="text"]:focus,
+    textarea:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: -1px;
+    }
+
+    button {
+      background: var(--badge-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button.primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #ffffff;
+    }
+
+    button.danger {
+      background: #8e2420;
+      border-color: #f85149;
+      color: #ffffff;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 1fr) minmax(420px, 1.3fr);
+      gap: 16px;
+      padding: 16px 20px;
+      min-height: calc(100vh - 64px);
+    }
+
+    @media (max-width: 980px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .column {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .muted {
+      color: var(--muted);
+      font-size: 0.8rem;
+    }
+
+    textarea#alertInput {
+      width: 100%;
+      min-height: 150px;
+      resize: vertical;
+    }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .badge-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .gov-badge {
+      background: rgba(210, 153, 34, 0.14);
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      color: #f0c969;
+      padding: 5px 9px;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      font-family: var(--mono);
+    }
+
+    .output-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      min-height: 220px;
+      max-height: 420px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--sans);
+      font-size: 0.9rem;
+    }
+
+    .trace-list,
+    .citation-list,
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+
+    .item-box {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-size: 0.82rem;
+    }
+
+    .item-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+      font-family: var(--mono);
+      font-weight: 600;
+    }
+
+    .mono-pre {
+      margin: 4px 0 0 0;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--muted);
+    }
+
+    .status-banner {
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 0.83rem;
+      font-family: var(--mono);
+      display: none;
+    }
+
+    .status-banner.visible {
+      display: block;
+    }
+
+    .status-banner.done {
+      background: rgba(63, 185, 80, 0.14);
+      border: 1px solid rgba(63, 185, 80, 0.4);
+      color: var(--ok);
+    }
+
+    .status-banner.error {
+      background: rgba(248, 81, 73, 0.14);
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      color: var(--err);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Incident Triage and Log Forensics Console</h1>
+      <span id="healthBadge" class="pill">Checking /healthz</span>
+      <span id="streamStateBadge" class="pill">Idle</span>
+    </div>
+    <div class="controls">
+      <label class="muted" for="threadIdInput">Thread ID</label>
+      <input id="threadIdInput" type="text" value="incident-001" maxlength="64" aria-label="Thread ID">
+      <button id="newThreadBtn" type="button">New Thread</button>
+      <button id="loadHistoryBtn" type="button">Load History</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="column">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Alert Payload (Read-Only Triage)</h2>
+          <button id="sampleAlertBtn" type="button">Insert Sample Alert</button>
+        </div>
+        <textarea id="alertInput" placeholder="Paste alert text, stack trace, or pager notification..."></textarea>
+        <div class="action-row">
+          <button id="runTriageBtn" class="primary" type="button">Run Triage</button>
+          <button id="stopStreamBtn" class="danger" type="button" disabled>Cancel Stream</button>
+          <span class="muted">Ingress and tool outputs are redacted before state persistence.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Governance Redaction Events</h2>
+          <span id="govCountBadge" class="pill">0 events</span>
+        </div>
+        <div id="governanceList" class="badge-list">
+          <span class="muted">No redaction or truncation events recorded in this run.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Historical Post-Mortem Citations</h2>
+          <span class="muted">RRF scores reflect within-query rank only</span>
+        </div>
+        <div id="citationsList" class="citation-list">
+          <span class="muted">No citations emitted yet.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Checkpointed Thread History</h2>
+          <span id="historyCountBadge" class="pill">0 turns</span>
+        </div>
+        <div id="historyList" class="history-list">
+          <span class="muted">Click Load History to inspect saved PostgreSQL checkpoints.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="column">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Streamed Investigation Report</h2>
+          <span id="tokenCountBadge" class="pill">0 chunks</span>
+        </div>
+        <div id="terminalBanner" class="status-banner"></div>
+        <div id="streamOutput" class="output-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Forensic Tool Execution Trace</h2>
+          <span id="toolCountBadge" class="pill">0 calls</span>
+        </div>
+        <div id="toolTraceList" class="trace-list">
+          <span class="muted">Tool calls will appear here as the agent investigates.</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const healthBadge = document.getElementById("healthBadge");
+      const streamStateBadge = document.getElementById("streamStateBadge");
+      const threadIdInput = document.getElementById("threadIdInput");
+      const newThreadBtn = document.getElementById("newThreadBtn");
+      const loadHistoryBtn = document.getElementById("loadHistoryBtn");
+      const sampleAlertBtn = document.getElementById("sampleAlertBtn");
+      const alertInput = document.getElementById("alertInput");
+      const runTriageBtn = document.getElementById("runTriageBtn");
+      const stopStreamBtn = document.getElementById("stopStreamBtn");
+      const govCountBadge = document.getElementById("govCountBadge");
+      const governanceList = document.getElementById("governanceList");
+      const citationsList = document.getElementById("citationsList");
+      const historyCountBadge = document.getElementById("historyCountBadge");
+      const historyList = document.getElementById("historyList");
+      const tokenCountBadge = document.getElementById("tokenCountBadge");
+      const terminalBanner = document.getElementById("terminalBanner");
+      const streamOutput = document.getElementById("streamOutput");
+      const toolCountBadge = document.getElementById("toolCountBadge");
+      const toolTraceList = document.getElementById("toolTraceList");
+
+      let activeAbortController = null;
+      let tokenChunkCount = 0;
+      let govEventCount = 0;
+      let toolCallCount = 0;
+      const toolCardsById = new Map();
+
+      function clearElement(el) {
+        while (el.firstChild) {
+          el.removeChild(el.firstChild);
+        }
+      }
+
+      function createTextEl(tag, className, text) {
+        const el = document.createElement(tag);
+        if (className) {
+          el.className = className;
+        }
+        el.textContent = text;
+        return el;
+      }
+
+      function setStreamState(label, tone) {
+        streamStateBadge.textContent = label;
+        streamStateBadge.className = "pill" + (tone ? " " + tone : "");
+      }
+
+      function showTerminalBanner(kind, text) {
+        terminalBanner.textContent = text;
+        terminalBanner.className = "status-banner visible " + kind;
+      }
+
+      function resetRunViews() {
+        tokenChunkCount = 0;
+        govEventCount = 0;
+        toolCallCount = 0;
+        toolCardsById.clear();
+
+        tokenCountBadge.textContent = "0 chunks";
+        govCountBadge.textContent = "0 events";
+        toolCountBadge.textContent = "0 calls";
+        streamOutput.textContent = "";
+        terminalBanner.className = "status-banner";
+        terminalBanner.textContent = "";
+
+        clearElement(governanceList);
+        governanceList.appendChild(
+          createTextEl("span", "muted", "No redaction or truncation events recorded in this run.")
+        );
+
+        clearElement(citationsList);
+        citationsList.appendChild(
+          createTextEl("span", "muted", "No citations emitted yet.")
+        );
+
+        clearElement(toolTraceList);
+        toolTraceList.appendChild(
+          createTextEl("span", "muted", "Tool calls will appear here as the agent investigates.")
+        );
+      }
+
+      async function refreshHealth() {
+        try {
+          const resp = await fetch("/healthz", { method: "GET" });
+          if (resp.ok) {
+            healthBadge.textContent = "Healthy";
+            healthBadge.className = "pill ok";
+          } else {
+            healthBadge.textContent = "Unhealthy (" + resp.status + ")";
+            healthBadge.className = "pill err";
+          }
+        } catch (_err) {
+          healthBadge.textContent = "Offline";
+          healthBadge.className = "pill err";
+        }
+      }
+
+      async function loadThreadHistory() {
+        const threadId = threadIdInput.value.trim();
+        if (!threadId) {
+          return;
+        }
+        clearElement(historyList);
+        historyList.appendChild(createTextEl("span", "muted", "Loading history..."));
+        try {
+          const resp = await fetch("/api/v1/threads/" + encodeURIComponent(threadId) + "/history");
+          if (resp.status === 404) {
+            historyCountBadge.textContent = "0 turns";
+            clearElement(historyList);
+            historyList.appendChild(createTextEl("span", "muted", "No checkpoints saved for this thread yet."));
+            return;
+          }
+          if (!resp.ok) {
+            const errData = await resp.json().catch(function () { return {}; });
+            clearElement(historyList);
+            historyList.appendChild(
+              createTextEl("span", "muted", "History error (" + resp.status + "): " + (errData.detail || "Request failed"))
+            );
+            return;
+          }
+          const body = await resp.json();
+          const turns = Array.isArray(body.turns) ? body.turns : [];
+          historyCountBadge.textContent = turns.length + " turns";
+          clearElement(historyList);
+          if (turns.length === 0) {
+            historyList.appendChild(createTextEl("span", "muted", "No checkpoint turns recorded."));
+            return;
+          }
+          turns.forEach(function (turn, idx) {
+            const box = createTextEl("div", "item-box", "");
+            const head = createTextEl("div", "item-head", "");
+            head.appendChild(createTextEl("span", "", "Checkpoint #" + (idx + 1) + " (" + (turn.source || "loop") + ")"));
+            head.appendChild(createTextEl("span", "muted", turn.timestamp || ""));
+            box.appendChild(head);
+
+            const msgs = Array.isArray(turn.messages) ? turn.messages : [];
+            msgs.forEach(function (m) {
+              const line = "[" + (m.role || "msg") + (m.name ? ":" + m.name : "") + "] " + (m.content_preview || "");
+              box.appendChild(createTextEl("pre", "mono-pre", line));
+            });
+            historyList.appendChild(box);
+          });
+        } catch (err) {
+          clearElement(historyList);
+          historyList.appendChild(createTextEl("span", "muted", "Failed to load history: " + String(err)));
+        }
+      }
+
+      function renderGovernanceEvent(payload) {
+        if (govEventCount === 0) {
+          clearElement(governanceList);
+        }
+        govEventCount += 1;
+        govCountBadge.textContent = govEventCount + " events";
+
+        const counts = payload.redaction_counts || {};
+        const countParts = Object.keys(counts).map(function (k) {
+          return k + "=" + counts[k];
+        });
+        const label =
+          "[" + (payload.stage || "unknown") +
+          (payload.tool_name ? ":" + payload.tool_name : "") +
+          "] " +
+          (countParts.length ? countParts.join(", ") : "no_pattern_match") +
+          (payload.truncated ? " | truncated=true" : "");
+
+        governanceList.appendChild(createTextEl("div", "gov-badge", label));
+      }
+
+      function renderToolStart(payload) {
+        if (toolCallCount === 0) {
+          clearElement(toolTraceList);
+        }
+        toolCallCount += 1;
+        toolCountBadge.textContent = toolCallCount + " calls";
+
+        const tcId = String(payload.tool_call_id || ("call-" + toolCallCount));
+        const box = createTextEl("div", "item-box", "");
+        const head = createTextEl("div", "item-head", "");
+        head.appendChild(createTextEl("span", "", String(payload.tool_name || "unknown")));
+        const statePill = createTextEl("span", "pill warn", "Running");
+        head.appendChild(statePill);
+        box.appendChild(head);
+
+        const argsStr = JSON.stringify(payload.args || {}, null, 2);
+        box.appendChild(createTextEl("pre", "mono-pre", "args: " + argsStr));
+        const outEl = createTextEl("pre", "mono-pre", "output: pending...");
+        box.appendChild(outEl);
+
+        toolTraceList.appendChild(box);
+        toolCardsById.set(tcId, { statePill: statePill, outEl: outEl });
+      }
+
+      function renderToolEnd(payload) {
+        const tcId = String(payload.tool_call_id || "");
+        const entry = toolCardsById.get(tcId);
+        if (!entry) {
+          renderToolStart({
+            tool_call_id: tcId,
+            tool_name: payload.tool_name || "unknown",
+            args: {},
+          });
+        }
+        const target = toolCardsById.get(tcId);
+        if (target) {
+          target.statePill.textContent = "Completed";
+          target.statePill.className = "pill ok";
+          target.outEl.textContent = "output_preview: " + String(payload.output_preview || "");
+        }
+      }
+
+      function renderCitations(payload) {
+        const matches = Array.isArray(payload.matches) ? payload.matches : [];
+        if (matches.length === 0) {
+          return;
+        }
+        clearElement(citationsList);
+        matches.forEach(function (match) {
+          const box = createTextEl("div", "item-box", "");
+          const head = createTextEl("div", "item-head", "");
+          head.appendChild(
+            createTextEl(
+              "span",
+              "",
+              String(match.incident_id || "unknown") + " (" + String(match.severity || "") + ")"
+            )
+          );
+          head.appendChild(
+            createTextEl("span", "pill", "RRF rank score: " + String(match.rrf_score))
+          );
+          box.appendChild(head);
+          box.appendChild(
+            createTextEl("pre", "mono-pre", "Root Cause: " + String(match.root_cause || ""))
+          );
+          box.appendChild(
+            createTextEl("pre", "mono-pre", "Remediation: " + String(match.remediation || ""))
+          );
+          citationsList.appendChild(box);
+        });
+      }
+
+      function dispatchSseEvent(eventName, rawData) {
+        let parsed;
+        try {
+          parsed = JSON.parse(rawData);
+        } catch (err) {
+          showTerminalBanner("error", "SSE JSON parse error for event " + eventName);
+          return;
+        }
+
+        if (eventName === "token") {
+          tokenChunkCount += 1;
+          tokenCountBadge.textContent = tokenChunkCount + " chunks";
+          streamOutput.textContent += String(parsed.text || "");
+          streamOutput.scrollTop = streamOutput.scrollHeight;
+        } else if (eventName === "tool_start") {
+          renderToolStart(parsed);
+        } else if (eventName === "tool_end") {
+          renderToolEnd(parsed);
+        } else if (eventName === "citations") {
+          renderCitations(parsed);
+        } else if (eventName === "governance_redaction") {
+          renderGovernanceEvent(parsed);
+        } else if (eventName === "done") {
+          setStreamState("Completed", "ok");
+          showTerminalBanner(
+            "done",
+            "Triage complete for thread_id=" + String(parsed.thread_id || "")
+          );
+        } else if (eventName === "error") {
+          setStreamState("Error", "err");
+          showTerminalBanner("error", String(parsed.message || "Unknown stream error"));
+        }
+      }
+
+      async function runTriageStream() {
+        const threadId = threadIdInput.value.trim();
+        const alertText = alertInput.value;
+        if (!threadId || !alertText.trim()) {
+          showTerminalBanner("error", "Both thread_id and alert_text are required.");
+          return;
+        }
+
+        resetRunViews();
+        setStreamState("Streaming", "warn");
+        runTriageBtn.disabled = true;
+        stopStreamBtn.disabled = false;
+
+        activeAbortController = new AbortController();
+
+        try {
+          const response = await fetch("/api/v1/triage/stream", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ thread_id: threadId, alert_text: alertText }),
+            signal: activeAbortController.signal,
+          });
+
+          if (!response.ok) {
+            const errBody = await response.json().catch(function () { return {}; });
+            setStreamState("Error", "err");
+            showTerminalBanner(
+              "error",
+              "HTTP " + response.status + ": " + String(errBody.detail || response.statusText)
+            );
+            return;
+          }
+
+          if (!response.body) {
+            setStreamState("Error", "err");
+            showTerminalBanner("error", "Response body stream unavailable.");
+            return;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              break;
+            }
+            buffer += decoder.decode(chunk.value, { stream: true });
+            buffer = buffer.replace(/\r\n/g, "\n");
+
+            let boundaryIndex = buffer.indexOf("\n\n");
+            while (boundaryIndex !== -1) {
+              const rawFrame = buffer.slice(0, boundaryIndex);
+              buffer = buffer.slice(boundaryIndex + 2);
+
+              if (rawFrame.trim() !== "") {
+                let eventName = "message";
+                const dataLines = [];
+                rawFrame.split("\n").forEach(function (line) {
+                  if (line.startsWith(":")) {
+                    return;
+                  }
+                  if (line.startsWith("event:")) {
+                    eventName = line.slice(6).trim();
+                  } else if (line.startsWith("data:")) {
+                    dataLines.push(line.slice(5).trimStart());
+                  }
+                });
+                if (dataLines.length > 0) {
+                  dispatchSseEvent(eventName, dataLines.join("\n"));
+                }
+              }
+
+              boundaryIndex = buffer.indexOf("\n\n");
+            }
+          }
+
+          if (buffer.trim() !== "") {
+            let eventName = "message";
+            const dataLines = [];
+            buffer.replace(/\r\n/g, "\n").split("\n").forEach(function (line) {
+              if (line.startsWith("event:")) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            });
+            if (dataLines.length > 0) {
+              dispatchSseEvent(eventName, dataLines.join("\n"));
+            }
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            setStreamState("Cancelled", "warn");
+            showTerminalBanner("error", "Stream cancelled by operator.");
+          } else {
+            setStreamState("Error", "err");
+            showTerminalBanner("error", "Stream failure: " + String(err));
+          }
+        } finally {
+          activeAbortController = null;
+          runTriageBtn.disabled = false;
+          stopStreamBtn.disabled = true;
+          loadThreadHistory();
+        }
+      }
+
+      newThreadBtn.addEventListener("click", function () {
+        threadIdInput.value = "incident-" + Date.now().toString(36);
+        resetRunViews();
+        clearElement(historyList);
+        historyCountBadge.textContent = "0 turns";
+        historyList.appendChild(createTextEl("span", "muted", "New thread initialized."));
+      });
+
+      loadHistoryBtn.addEventListener("click", loadThreadHistory);
+
+      sampleAlertBtn.addEventListener("click", function () {
+        alertInput.value =
+          "SEV-1 Alert on payment-gateway (pod 172.18.0.5): HTTP 503 connection pool exhaustion, " +
+          "client_ip=203.0.113.10, reporter=oncall-canary@example.com, " +
+          "trace_key=sk-or-v1-canary0123456789abcdef0123456789abcdef";
+      });
+
+      runTriageBtn.addEventListener("click", runTriageStream);
+
+      stopStreamBtn.addEventListener("click", function () {
+        if (activeAbortController) {
+          activeAbortController.abort();
+        }
+      });
+
+      refreshHealth();
+      setInterval(refreshHealth, 15000);
+    })();
+  </script>
+</body>
+</html>
