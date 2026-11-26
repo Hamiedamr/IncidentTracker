@@ -1,19 +1,17 @@
-from __future__ import annotations
-
 import asyncio
-import json
-import logging
-import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
-from fastapi import FastAPI, HTTPException, Request
+import orjson
+from fastapi import FastAPI, HTTPException, Path as FastAPIPath, Request
 from fastapi.responses import FileResponse, JSONResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
-from pydantic import BaseModel
-from sse_starlette.sse import EventSourceResponse
+from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
 from agent import build_triage_agent
 from config import settings
@@ -33,54 +31,56 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _INDEX_PATH = Path(__file__).with_name("index.html")
+
+type ThreadId = Annotated[str, Field(pattern=_THREAD_ID_PATTERN)]
+
+
+class AppState(TypedDict):
+    state_store: StateStore
+    knowledge_base: KnowledgeBase
+    agent: CompiledStateGraph[Any, Any, Any, Any]
+    active_threads: set[str]
 
 
 class TriageStreamRequest(BaseModel):
-    thread_id: str
+    thread_id: ThreadId
     alert_text: str
 
 
-def _validate_thread_id(thread_id: str) -> str:
-    if not _THREAD_ID_RE.fullmatch(thread_id):
-        raise HTTPException(
-            status_code=422,
-            detail="thread_id must match ^[A-Za-z0-9_-]{1,64}$.",
-        )
-    return thread_id
-
-
-def _sse_payload(event_name: str, data: dict[str, Any]) -> dict[str, str]:
-    return {
-        "event": event_name,
-        "data": json.dumps(data, ensure_ascii=True, separators=(",", ":")),
-    }
+def _sse_event(event_name: str, data: dict[str, Any]) -> ServerSentEvent:
+    return ServerSentEvent(
+        event=event_name,
+        data=orjson.dumps(data).decode(),
+    )
 
 
 def _extract_message_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("type") == "text":
-                text_val = block.get("text")
-                if isinstance(text_val, str):
-                    parts.append(text_val)
-        return "".join(parts)
-    return ""
+    match content:
+        case str():
+            return content
+        case list():
+            parts: list[str] = []
+            for block in content:
+                match block:
+                    case str():
+                        parts.append(block)
+                    case {"type": "text", "text": str() as text_val}:
+                        parts.append(text_val)
+            return "".join(parts)
+        case _:
+            return ""
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(_app: FastAPI) -> AsyncIterator[AppState]:
     verify_redaction_canaries()
     state_store = StateStore(settings)
     knowledge_base = KnowledgeBase(settings)
 
     async with AsyncExitStack() as stack:
+        stack.callback(logger.info, "application_stopped event=lifespan_shutdown")
         await state_store.initialize()
         stack.push_async_callback(state_store.close)
         stack.push_async_callback(knowledge_base.close)
@@ -91,16 +91,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             state_store=state_store,
             knowledge_base=knowledge_base,
         )
-
-        app.state.state_store = state_store
-        app.state.knowledge_base = knowledge_base
-        app.state.agent = compiled_agent
-        app.state.active_threads = set()
-        app.state.active_threads_lock = asyncio.Lock()
         logger.info("application_started event=lifespan_ready")
 
-        yield
-        logger.info("application_stopped event=lifespan_shutdown")
+        yield {
+            "state_store": state_store,
+            "knowledge_base": knowledge_base,
+            "agent": compiled_agent,
+            "active_threads": set(),
+        }
 
 
 app = FastAPI(
@@ -117,8 +115,8 @@ async def serve_console() -> FileResponse:
 
 @app.get("/healthz")
 async def healthz(request: Request) -> JSONResponse:
-    state_store: StateStore = request.app.state.state_store
-    knowledge_base: KnowledgeBase = request.app.state.knowledge_base
+    state_store: StateStore = request.state.state_store
+    knowledge_base: KnowledgeBase = request.state.knowledge_base
     try:
         await state_store.healthcheck()
         await knowledge_base.healthcheck()
@@ -138,9 +136,11 @@ async def healthz(request: Request) -> JSONResponse:
 
 
 @app.get("/api/v1/threads/{thread_id}/history")
-async def get_thread_history(thread_id: str, request: Request) -> dict[str, Any]:
-    _validate_thread_id(thread_id)
-    state_store: StateStore = request.app.state.state_store
+async def get_thread_history(
+    thread_id: Annotated[str, FastAPIPath(pattern=_THREAD_ID_PATTERN)],
+    request: Request,
+) -> dict[str, Any]:
+    state_store: StateStore = request.state.state_store
     turns = await state_store.get_thread_history(thread_id)
     if turns is None:
         raise HTTPException(status_code=404, detail="Thread not found.")
@@ -151,7 +151,7 @@ async def get_thread_history(thread_id: str, request: Request) -> dict[str, Any]
 async def stream_triage(
     payload: TriageStreamRequest, request: Request
 ) -> EventSourceResponse:
-    thread_id = _validate_thread_id(payload.thread_id)
+    thread_id = payload.thread_id
     if not payload.alert_text.strip():
         raise HTTPException(status_code=422, detail="alert_text must not be empty.")
     if len(payload.alert_text) > settings.MAX_ALERT_CHARS:
@@ -160,18 +160,15 @@ async def stream_triage(
             detail=f"alert_text exceeds MAX_ALERT_CHARS ({settings.MAX_ALERT_CHARS}).",
         )
 
-    active_threads: set[str] = request.app.state.active_threads
-    active_lock: asyncio.Lock = request.app.state.active_threads_lock
+    active_threads: set[str] = request.state.active_threads
+    if thread_id in active_threads:
+        raise HTTPException(
+            status_code=409,
+            detail="A triage stream is already running for this thread_id.",
+        )
+    active_threads.add(thread_id)
 
-    async with active_lock:
-        if thread_id in active_threads:
-            raise HTTPException(
-                status_code=409,
-                detail="A triage stream is already running for this thread_id.",
-            )
-        active_threads.add(thread_id)
-
-    state_store: StateStore = request.app.state.state_store
+    state_store: StateStore = request.state.state_store
     try:
         ingress_result = redact_and_budget(
             payload.alert_text, max_chars=settings.MAX_ALERT_CHARS
@@ -192,29 +189,30 @@ async def stream_triage(
                 thread_id,
                 ingress_result.original_length,
                 ingress_result.final_length,
-                json.dumps(ingress_result.redaction_counts, sort_keys=True),
+                orjson.dumps(
+                    ingress_result.redaction_counts, option=orjson.OPT_SORT_KEYS
+                ).decode(),
             )
     except Exception:
-        async with active_lock:
-            active_threads.discard(thread_id)
+        active_threads.discard(thread_id)
         raise
 
-    agent = request.app.state.agent
+    agent: CompiledStateGraph[Any, Any, Any, Any] = request.state.agent
     recursion_limit = max(
         150,
         (settings.MODEL_CALL_RUN_LIMIT + settings.TOOL_CALL_RUN_LIMIT) * 6 + 30,
     )
-    run_config = {
+    run_config: dict[str, Any] = {
         "configurable": {"thread_id": thread_id},
         "recursion_limit": recursion_limit,
     }
 
-    async def event_generator() -> AsyncIterator[dict[str, str]]:
+    async def event_generator() -> AsyncIterator[ServerSentEvent]:
         started_tool_calls: set[str] = set()
         terminal_emitted = False
         try:
             if ingress_result.changed:
-                yield _sse_payload(
+                yield _sse_event(
                     "governance_redaction",
                     {
                         "type": "governance_redaction",
@@ -230,9 +228,10 @@ async def stream_triage(
                     {"messages": [{"role": "user", "content": ingress_result.text}]},
                     config=run_config,
                     stream_mode=["messages", "updates", "custom"],
+                    version="v2",
                 )
             ) as stream_iter:
-                async for raw_chunk in stream_iter:
+                async for part in stream_iter:
                     if await request.is_disconnected():
                         logger.info(
                             "client_disconnected thread_id=%s event=stream_cancelled",
@@ -240,96 +239,93 @@ async def stream_triage(
                         )
                         return
 
-                    if isinstance(raw_chunk, tuple) and len(raw_chunk) == 2:
-                        mode, data = raw_chunk
-                    elif isinstance(raw_chunk, dict) and "type" in raw_chunk:
-                        mode = raw_chunk["type"]
-                        data = raw_chunk.get("data")
-                    else:
-                        continue
-
-                    if mode == "messages":
-                        if not isinstance(data, tuple) or len(data) < 1:
-                            continue
-                        msg_chunk = data[0]
-                        if isinstance(msg_chunk, (AIMessageChunk, AIMessage)):
+                    match part:
+                        case {"type": "messages", "data": (msg_chunk, _metadata)} if isinstance(
+                            msg_chunk, (AIMessageChunk, AIMessage)
+                        ):
                             raw_text = _extract_message_text(msg_chunk.content)
                             if raw_text:
                                 clean_text, _ = redact_text(raw_text)
-                                yield _sse_payload("token", {"text": clean_text})
+                                yield _sse_event("token", {"text": clean_text})
 
-                    elif mode == "updates" and isinstance(data, dict):
-                        for node_payload in data.values():
-                            if not isinstance(node_payload, dict):
-                                continue
-                            messages = node_payload.get("messages")
-                            if not isinstance(messages, list):
-                                continue
-                            for msg in messages:
-                                if isinstance(msg, AIMessage) and msg.tool_calls:
-                                    for tc in msg.tool_calls:
-                                        tc_id = str(tc.get("id") or "")
-                                        tc_name = str(tc.get("name") or "unknown")
-                                        tc_args = redact_structured(tc.get("args") or {})
+                        case {"type": "updates", "data": dict() as node_updates}:
+                            for node_name, node_payload in node_updates.items():
+                                if not isinstance(node_payload, dict):
+                                    continue
+                                messages = node_payload.get("messages")
+                                if not isinstance(messages, list):
+                                    continue
+                                for msg in messages:
+                                    if isinstance(msg, AIMessage) and msg.tool_calls:
+                                        for tc in msg.tool_calls:
+                                            tc_id = str(tc.get("id") or "")
+                                            tc_name = str(tc.get("name") or "unknown")
+                                            tc_args = redact_structured(tc.get("args") or {})
+                                            if tc_id not in started_tool_calls:
+                                                started_tool_calls.add(tc_id)
+                                                yield _sse_event(
+                                                    "tool_start",
+                                                    {
+                                                        "tool_call_id": tc_id,
+                                                        "tool_name": tc_name,
+                                                        "args": tc_args,
+                                                    },
+                                                )
+                                    elif isinstance(msg, ToolMessage):
+                                        tc_id = str(msg.tool_call_id or "")
+                                        tc_name = str(msg.name or "unknown")
                                         if tc_id not in started_tool_calls:
                                             started_tool_calls.add(tc_id)
-                                            yield _sse_payload(
+                                            yield _sse_event(
                                                 "tool_start",
                                                 {
                                                     "tool_call_id": tc_id,
                                                     "tool_name": tc_name,
-                                                    "args": tc_args,
+                                                    "args": {},
                                                 },
                                             )
-                                elif isinstance(msg, ToolMessage):
-                                    tc_id = str(msg.tool_call_id or "")
-                                    tc_name = str(msg.name or "unknown")
-                                    if tc_id not in started_tool_calls:
-                                        started_tool_calls.add(tc_id)
-                                        yield _sse_payload(
-                                            "tool_start",
+                                        content_text = (
+                                            msg.content
+                                            if isinstance(msg.content, str)
+                                            else orjson.dumps(msg.content, default=str).decode()
+                                        )
+                                        preview_res = redact_and_budget(
+                                            content_text, max_chars=500
+                                        )
+                                        yield _sse_event(
+                                            "tool_end",
                                             {
                                                 "tool_call_id": tc_id,
                                                 "tool_name": tc_name,
-                                                "args": {},
+                                                "output_preview": preview_res.text,
                                             },
                                         )
-                                    content_text = (
-                                        msg.content
-                                        if isinstance(msg.content, str)
-                                        else json.dumps(msg.content, ensure_ascii=True, default=str)
-                                    )
-                                    preview_res = redact_and_budget(content_text, max_chars=500)
-                                    yield _sse_payload(
-                                        "tool_end",
-                                        {
-                                            "tool_call_id": tc_id,
-                                            "tool_name": tc_name,
-                                            "output_preview": preview_res.text,
-                                        },
-                                    )
-                                    citations = parse_citations_from_tool_output(
-                                        tc_name, content_text
-                                    )
-                                    if citations:
-                                        yield _sse_payload(
-                                            "citations", {"matches": citations}
+                                        citations = parse_citations_from_tool_output(
+                                            tc_name, content_text
                                         )
+                                        if citations:
+                                            yield _sse_event(
+                                                "citations", {"matches": citations}
+                                            )
 
-                    elif mode == "custom" and isinstance(data, dict):
-                        if data.get("type") == "governance_redaction":
-                            yield _sse_payload(
+                        case {
+                            "type": "custom",
+                            "data": {"type": "governance_redaction"} as custom_data,
+                        }:
+                            yield _sse_event(
                                 "governance_redaction",
                                 {
                                     "type": "governance_redaction",
-                                    "stage": str(data.get("stage", "tool_output")),
-                                    "tool_name": data.get("tool_name"),
-                                    "redaction_counts": data.get("redaction_counts", {}),
-                                    "truncated": bool(data.get("truncated", False)),
+                                    "stage": str(custom_data.get("stage", "tool_output")),
+                                    "tool_name": custom_data.get("tool_name"),
+                                    "redaction_counts": custom_data.get(
+                                        "redaction_counts", {}
+                                    ),
+                                    "truncated": bool(custom_data.get("truncated", False)),
                                 },
                             )
 
-            yield _sse_payload("done", {"thread_id": thread_id})
+            yield _sse_event("done", {"thread_id": thread_id})
             terminal_emitted = True
             logger.info("triage_stream_complete thread_id=%s event=done", thread_id)
 
@@ -346,9 +342,8 @@ async def stream_triage(
                 safe_msg, _ = redact_text(
                     f"Triage execution failed ({type(exc).__name__})."
                 )
-                yield _sse_payload("error", {"message": safe_msg})
+                yield _sse_event("error", {"message": safe_msg})
         finally:
-            async with active_lock:
-                active_threads.discard(thread_id)
+            active_threads.discard(thread_id)
 
     return EventSourceResponse(event_generator())

@@ -1,41 +1,40 @@
-from __future__ import annotations
-
-import json
 import logging
 from pathlib import Path
 from typing import Any, Literal
 
+import orjson
 from langchain_core.messages import BaseMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from config import Settings
 
 logger = logging.getLogger(__name__)
 
-AuditStage = Literal["ingress", "tool_output"]
+type AuditStage = Literal["ingress", "tool_output"]
 
 
 def _summarize_message(msg: BaseMessage | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(msg, dict):
-        role = str(msg.get("type") or msg.get("role") or "unknown")
-        content = msg.get("content", "")
-        tool_calls = msg.get("tool_calls") or []
-        name = msg.get("name")
-    else:
-        role = str(getattr(msg, "type", "unknown"))
-        content = getattr(msg, "content", "")
-        tool_calls = getattr(msg, "tool_calls", None) or []
-        name = getattr(msg, "name", None)
+    match msg:
+        case dict():
+            role = str(msg.get("type") or msg.get("role") or "unknown")
+            content = msg.get("content", "")
+            tool_calls = msg.get("tool_calls") or []
+            name = msg.get("name")
+        case _:
+            role = str(getattr(msg, "type", "unknown"))
+            content = getattr(msg, "content", "")
+            tool_calls = getattr(msg, "tool_calls", None) or []
+            name = getattr(msg, "name", None)
 
-    if not isinstance(content, str):
-        content_text = json.dumps(content, ensure_ascii=True, default=str)
-    else:
-        content_text = content
-
+    content_text = (
+        content
+        if isinstance(content, str)
+        else orjson.dumps(content, default=str).decode()
+    )
     preview = content_text[:400] + ("..." if len(content_text) > 400 else "")
     summary: dict[str, Any] = {
         "role": role,
@@ -67,11 +66,8 @@ class StateStore:
                 "prepare_threshold": 0,
             },
         )
-        serde = JsonPlusSerializer()
-        self.checkpointer: AsyncPostgresSaver = AsyncPostgresSaver(
-            self._pool,
-            serde=serde,
-        )
+        # Default JsonPlusSerializer honors LANGGRAPH_STRICT_MSGPACK=true.
+        self.checkpointer: AsyncPostgresSaver = AsyncPostgresSaver(self._pool)
         # Intentionally initialized without an index configuration (no pgvector dependency).
         self.store: AsyncPostgresStore = AsyncPostgresStore(self._pool)
 
@@ -80,8 +76,7 @@ class StateStore:
         await self._pool.open(wait=True)
         await self.checkpointer.setup()
         await self.store.setup()
-        schema_path = Path(__file__).with_name("schema.sql")
-        schema_sql = schema_path.read_text(encoding="utf-8")
+        schema_sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         statements = [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
         async with self._pool.connection() as conn:
             for stmt in statements:
@@ -110,11 +105,10 @@ class StateStore:
         final_length: int,
     ) -> None:
         """Persist a secret-free redaction/truncation audit record; raises on failure."""
-        counts_json = json.dumps(redaction_counts, sort_keys=True)
         query = (
             "INSERT INTO redaction_audit_log "
             "(thread_id, stage, tool_name, redaction_counts, truncated, original_length, final_length) "
-            "VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s)"
+            "VALUES (%s, %s, %s, %s, %s, %s, %s)"
         )
         async with self._pool.connection() as conn:
             await conn.execute(
@@ -123,7 +117,7 @@ class StateStore:
                     thread_id,
                     stage,
                     tool_name,
-                    counts_json,
+                    Jsonb(redaction_counts),
                     truncated,
                     original_length,
                     final_length,
@@ -145,18 +139,14 @@ class StateStore:
         for cp_tuple in checkpoints:
             checkpoint = cp_tuple.checkpoint
             metadata = cp_tuple.metadata or {}
-            channel_values = checkpoint.get("channel_values", {})
-            raw_messages = channel_values.get("messages", [])
-            summarized_messages = [
-                _summarize_message(msg) for msg in raw_messages
-            ]
+            raw_messages = checkpoint.get("channel_values", {}).get("messages", [])
             turns.append(
                 {
                     "checkpoint_id": str(checkpoint.get("id", "")),
                     "timestamp": str(checkpoint.get("ts", "")),
                     "source": str(metadata.get("source", "")),
                     "step": metadata.get("step"),
-                    "messages": summarized_messages,
+                    "messages": [_summarize_message(msg) for msg in raw_messages],
                 }
             )
         return turns

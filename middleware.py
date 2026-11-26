@@ -1,13 +1,12 @@
-from __future__ import annotations
-
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 import ipaddress
-import json
 import logging
 import re
-from collections import Counter
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, override
 
+import orjson
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
@@ -39,7 +38,7 @@ _PEM_KEY_RE = re.compile(
 )
 
 _JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"
+    r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"
 )
 
 _AUTH_HEADER_RE = re.compile(
@@ -60,7 +59,7 @@ _AWS_SECRET_KEY_RE = re.compile(
 )
 
 _API_KEY_PREFIX_RE = re.compile(
-    r"\b(?:sk-or-v1-[A-Za-z0-9_-]{12,}|sk-or-[A-Za-z0-9_-]{10,}|sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b"
+    r"\b(?:sk-or-v1-[A-Za-z0-9_-]{10,}|sk-or-[A-Za-z0-9_-]{8,}|sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b"
 )
 
 _GENERIC_SECRET_KV_RE = re.compile(
@@ -103,6 +102,9 @@ def _is_preserved_ip(raw_candidate: str) -> bool | None:
         addr = ipaddress.ip_address(normalized)
     except ValueError:
         return None
+
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
 
     if isinstance(addr, ipaddress.IPv4Address):
         return any(addr in net for net in _PRESERVED_IPV4_NETWORKS)
@@ -154,14 +156,12 @@ def truncate_head_tail(text: str, max_chars: int) -> tuple[str, bool]:
 
     if max_chars < 64:
         omitted = len(text) - max_chars
-        marker = f"[TRUNCATED: {omitted} chars]"
-        return marker[:max_chars], True
+        return f"[TRUNCATED: {omitted} chars]"[:max_chars], True
 
     # Iteratively converge on exact omitted char count so marker matches dropped slice length.
     omitted_guess = len(text) - max_chars + 32
     head_len = 0
     tail_len = 0
-    marker = ""
     for _ in range(4):
         marker = f"\n[TRUNCATED: {omitted_guess} chars]\n"
         budget = max(0, max_chars - len(marker))
@@ -175,8 +175,7 @@ def truncate_head_tail(text: str, max_chars: int) -> tuple[str, bool]:
     marker = f"\n[TRUNCATED: {len(text) - (head_len + tail_len)} chars]\n"
     head = text[:head_len]
     tail = text[len(text) - tail_len :] if tail_len > 0 else ""
-    truncated_text = f"{head}{marker}{tail}"
-    return truncated_text, True
+    return f"{head}{marker}{tail}", True
 
 
 def redact_and_budget(raw_text: str, max_chars: int | None = None) -> RedactionResult:
@@ -199,16 +198,16 @@ def redact_and_budget(raw_text: str, max_chars: int | None = None) -> RedactionR
 
 def redact_structured(value: Any) -> Any:
     """Recursively redact string fields in nested JSON-like structures."""
-    if isinstance(value, str):
-        redacted, _ = redact_text(value)
-        return redacted
-    if isinstance(value, list):
-        return [redact_structured(item) for item in value]
-    if isinstance(value, tuple):
-        return [redact_structured(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): redact_structured(v) for k, v in value.items()}
-    return value
+    match value:
+        case str():
+            redacted, _ = redact_text(value)
+            return redacted
+        case list() | tuple():
+            return [redact_structured(item) for item in value]
+        case dict():
+            return {str(k): redact_structured(v) for k, v in value.items()}
+        case _:
+            return value
 
 
 CANARY_FIXTURES: dict[str, str] = {
@@ -271,18 +270,19 @@ def verify_redaction_canaries() -> None:
 def _tool_content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
-    return json.dumps(content, ensure_ascii=True, default=str)
+    return orjson.dumps(content, default=str).decode()
 
 
-def _get_current_thread_id() -> str:
-    try:
-        cfg = get_config()
-        configurable = cfg.get("configurable", {})
-        thread_id = configurable.get("thread_id")
-        if isinstance(thread_id, str) and thread_id:
-            return thread_id
-    except RuntimeError:
-        pass
+def _resolve_thread_id(runtime: Any = None) -> str:
+    cfg = getattr(runtime, "config", None)
+    if not isinstance(cfg, dict):
+        try:
+            cfg = get_config()
+        except RuntimeError:
+            cfg = {}
+    thread_id = cfg.get("configurable", {}).get("thread_id")
+    if isinstance(thread_id, str) and thread_id:
+        return thread_id
     return "unknown"
 
 
@@ -294,10 +294,11 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
         self._state_store = state_store
         self._max_tool_output_chars = max_tool_output_chars
 
+    @override
     async def abefore_model(
         self, state: Any, runtime: Runtime[Any]
     ) -> dict[str, Any] | None:
-        thread_id = _get_current_thread_id()
+        thread_id = _resolve_thread_id(runtime)
         messages = state.get("messages", []) if isinstance(state, dict) else []
         logger.info(
             "agent_before_model thread_id=%s event=before_model message_count=%d",
@@ -307,7 +308,11 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
         return None
 
     async def _sanitize_tool_message(
-        self, message: ToolMessage, thread_id: str, fallback_tool_name: str
+        self,
+        message: ToolMessage,
+        thread_id: str,
+        fallback_tool_name: str,
+        runtime: Any = None,
     ) -> ToolMessage:
         tool_name = str(message.name or fallback_tool_name)
         raw_text = _tool_content_to_text(message.content)
@@ -324,23 +329,25 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
                 original_length=result.original_length,
                 final_length=result.final_length,
             )
-            try:
-                writer = get_stream_writer()
-                writer(
-                    {
-                        "type": "governance_redaction",
-                        "stage": "tool_output",
-                        "tool_name": tool_name,
-                        "redaction_counts": result.redaction_counts,
-                        "truncated": result.truncated,
-                    }
-                )
-            except RuntimeError:
-                logger.warning(
-                    "stream_writer_unavailable thread_id=%s event=governance_redaction tool_name=%s",
-                    thread_id,
-                    tool_name,
-                )
+            payload = {
+                "type": "governance_redaction",
+                "stage": "tool_output",
+                "tool_name": tool_name,
+                "redaction_counts": result.redaction_counts,
+                "truncated": result.truncated,
+            }
+            writer = getattr(runtime, "stream_writer", None)
+            if writer is not None:
+                writer(payload)
+            else:
+                try:
+                    get_stream_writer()(payload)
+                except RuntimeError:
+                    logger.warning(
+                        "stream_writer_unavailable thread_id=%s event=governance_redaction tool_name=%s",
+                        thread_id,
+                        tool_name,
+                    )
 
             logger.info(
                 "tool_output_sanitized thread_id=%s event=governance_redaction tool_name=%s original_length=%d final_length=%d truncated=%s counts=%s",
@@ -349,44 +356,39 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
                 result.original_length,
                 result.final_length,
                 result.truncated,
-                json.dumps(result.redaction_counts, sort_keys=True),
+                orjson.dumps(result.redaction_counts, option=orjson.OPT_SORT_KEYS).decode(),
             )
             return message.model_copy(update={"content": result.text})
 
         return message
 
+    @override
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        tool_call = request.tool_call
-        tool_name = str(tool_call.get("name", "unknown"))
-        thread_id = _get_current_thread_id()
-
+        tool_name = str(request.tool_call.get("name", "unknown"))
+        thread_id = _resolve_thread_id(request.runtime)
         outcome = await handler(request)
 
-        if isinstance(outcome, ToolMessage):
-            return await self._sanitize_tool_message(outcome, thread_id, tool_name)
-
-        if isinstance(outcome, Command) and isinstance(outcome.update, dict):
-            update_copy = dict(outcome.update)
-            messages = update_copy.get("messages")
-            if isinstance(messages, list):
-                sanitized_messages: list[Any] = []
-                for item in messages:
-                    if isinstance(item, ToolMessage):
-                        sanitized_messages.append(
-                            await self._sanitize_tool_message(item, thread_id, tool_name)
-                        )
-                    else:
-                        sanitized_messages.append(item)
-                update_copy["messages"] = sanitized_messages
-                return Command(
-                    graph=outcome.graph,
-                    update=update_copy,
-                    resume=outcome.resume,
-                    goto=outcome.goto,
+        match outcome:
+            case ToolMessage():
+                return await self._sanitize_tool_message(
+                    outcome, thread_id, tool_name, request.runtime
                 )
-
-        return outcome
+            case Command(update=dict() as update_dict) if isinstance(
+                update_dict.get("messages"), list
+            ):
+                update_copy = dict(update_dict)
+                update_copy["messages"] = [
+                    await self._sanitize_tool_message(
+                        item, thread_id, tool_name, request.runtime
+                    )
+                    if isinstance(item, ToolMessage)
+                    else item
+                    for item in update_dict["messages"]
+                ]
+                return replace(outcome, update=update_copy)
+            case _:
+                return outcome

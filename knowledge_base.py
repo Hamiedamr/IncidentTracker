@@ -1,14 +1,23 @@
-from __future__ import annotations
-
-import asyncio
 import logging
 import uuid
 from typing import Any
-from urllib.parse import urljoin
 
 import httpx
-from neo4j import AsyncDriver, AsyncGraphDatabase
+from neo4j import AsyncDriver, AsyncGraphDatabase, RoutingControl
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    RateLimitError,
+)
 from qdrant_client import AsyncQdrantClient, models
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 from config import Settings
 
@@ -128,99 +137,6 @@ class CollectionSchemaError(RuntimeError):
     """Raised when an existing Qdrant collection does not match expected vector schema."""
 
 
-class OpenAICompatibleEmbeddingClient:
-    """Async OpenAI-compatible embeddings client with retry/backoff and dimension checks."""
-
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        api_key: str | None,
-        model_name: str,
-        expected_dimensions: int,
-        max_retries: int = 3,
-        timeout_seconds: float = 30.0,
-    ) -> None:
-        normalized_base = base_url.rstrip("/") + "/"
-        self._endpoint = urljoin(normalized_base, "embeddings")
-        self._api_key = api_key
-        self._model_name = model_name
-        self._expected_dimensions = expected_dimensions
-        self._max_retries = max_retries
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds, connect=10.0)
-        )
-
-    async def close(self) -> None:
-        await self._client.aclose()
-
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Embed a batch of texts, sorting by returned index and validating dimensions."""
-        if not texts:
-            return []
-
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-
-        payload: dict[str, Any] = {
-            "model": self._model_name,
-            "input": texts,
-        }
-
-        last_error: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = await self._client.post(
-                    self._endpoint,
-                    headers=headers,
-                    json=payload,
-                )
-            except httpx.TransportError as exc:
-                last_error = exc
-                if attempt >= self._max_retries:
-                    raise
-                await asyncio.sleep(0.5 * (2**attempt))
-                continue
-
-            if response.status_code == 429 or 500 <= response.status_code < 600:
-                last_error = httpx.HTTPStatusError(
-                    f"Embedding endpoint returned HTTP {response.status_code}",
-                    request=response.request,
-                    response=response,
-                )
-                if attempt >= self._max_retries:
-                    raise last_error
-                await asyncio.sleep(0.5 * (2**attempt))
-                continue
-
-            response.raise_for_status()
-            body = response.json()
-            data = body.get("data")
-            if not isinstance(data, list) or len(data) != len(texts):
-                raise RuntimeError(
-                    "Embedding response data count did not match input batch length."
-                )
-
-            sorted_items = sorted(data, key=lambda item: int(item["index"]))
-            vectors: list[list[float]] = []
-            for item in sorted_items:
-                raw_vec = item.get("embedding")
-                if not isinstance(raw_vec, list):
-                    raise RuntimeError("Embedding item missing vector list.")
-                vec = [float(x) for x in raw_vec]
-                if len(vec) != self._expected_dimensions:
-                    raise EmbeddingDimensionError(
-                        f"Embedding dimension mismatch: expected {self._expected_dimensions}, got {len(vec)}."
-                    )
-                vectors.append(vec)
-            return vectors
-
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError("Embedding request failed without a response.")
-
-
 def _postmortem_to_text(item: dict[str, Any]) -> str:
     tags = ", ".join(str(t) for t in item.get("tags", []))
     return (
@@ -250,13 +166,14 @@ class KnowledgeBase:
         embedding_key = (
             app_settings.effective_embedding_api_key.get_secret_value()
             if app_settings.effective_embedding_api_key is not None
-            else None
+            else "airgapped-local"
         )
-        self._embeddings = OpenAICompatibleEmbeddingClient(
-            base_url=app_settings.effective_embedding_base_url,
+        normalized_base = app_settings.effective_embedding_base_url.rstrip("/") + "/"
+        self._openai = AsyncOpenAI(
+            base_url=normalized_base,
             api_key=embedding_key,
-            model_name=app_settings.EMBEDDING_MODEL_NAME,
-            expected_dimensions=app_settings.EMBEDDING_DIMENSIONS,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            max_retries=0,
         )
         self._neo4j_driver: AsyncDriver | None = None
         if app_settings.GRAPH_RAG_ENABLED:
@@ -271,9 +188,48 @@ class KnowledgeBase:
                 ),
             )
 
-    @property
-    def embedding_client(self) -> OpenAICompatibleEmbeddingClient:
-        return self._embeddings
+    @retry(
+        retry=retry_if_exception_type(
+            (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError)
+        ),
+        stop=stop_after_attempt(4),
+        wait=wait_exponential_jitter(initial=0.5, max=8.0),
+        reraise=True,
+    )
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Embed texts using OpenAI-compatible SDK, sorting by index and validating dimensions."""
+        if not texts:
+            return []
+
+        kwargs: dict[str, Any] = {
+            "model": self._settings.EMBEDDING_MODEL_NAME,
+            "input": texts,
+        }
+        if self._settings.is_openrouter_embedding:
+            kwargs["extra_body"] = {
+                "provider": {
+                    "data_collection": self._settings.OPENROUTER_DATA_COLLECTION,
+                    "zdr": self._settings.OPENROUTER_REQUIRE_ZDR,
+                }
+            }
+
+        response = await self._openai.embeddings.create(**kwargs)
+        if len(response.data) != len(texts):
+            raise RuntimeError(
+                "Embedding response data count did not match input batch length."
+            )
+
+        sorted_items = sorted(response.data, key=lambda item: item.index)
+        vectors: list[list[float]] = []
+        expected_dims = self._settings.EMBEDDING_DIMENSIONS
+        for item in sorted_items:
+            vec = [float(x) for x in item.embedding]
+            if len(vec) != expected_dims:
+                raise EmbeddingDimensionError(
+                    f"Embedding dimension mismatch: expected {expected_dims}, got {len(vec)}."
+                )
+            vectors.append(vec)
+        return vectors
 
     async def initialize(self) -> None:
         """Validate or create Qdrant collection, seed post-mortems, and optionally seed Neo4j."""
@@ -283,15 +239,14 @@ class KnowledgeBase:
             await self._seed_neo4j_topology()
 
     async def close(self) -> None:
-        await self._embeddings.close()
+        await self._openai.close()
         await self._qdrant.close()
         if self._neo4j_driver is not None:
             await self._neo4j_driver.close()
 
     async def healthcheck(self) -> None:
         """Verify Qdrant collection exists and optional Neo4j responds."""
-        exists = await self._qdrant.collection_exists(self._collection_name)
-        if not exists:
+        if not await self._qdrant.collection_exists(self._collection_name):
             raise RuntimeError(
                 f"Qdrant collection '{self._collection_name}' does not exist."
             )
@@ -303,8 +258,7 @@ class KnowledgeBase:
         return int(info.points_count or 0)
 
     async def _ensure_collection(self) -> None:
-        exists = await self._qdrant.collection_exists(self._collection_name)
-        if exists:
+        if await self._qdrant.collection_exists(self._collection_name):
             info = await self._qdrant.get_collection(self._collection_name)
             vectors_cfg = info.config.params.vectors
             if not isinstance(vectors_cfg, dict) or "dense" not in vectors_cfg:
@@ -367,26 +321,24 @@ class KnowledgeBase:
 
     async def _seed_postmortems(self) -> None:
         docs_text = [_postmortem_to_text(item) for item in POSTMORTEM_FIXTURES]
-        dense_vectors = await self._embeddings.embed_texts(docs_text)
+        dense_vectors = await self.embed_texts(docs_text)
 
-        points: list[models.PointStruct] = []
-        for item, doc_text, dense_vec in zip(
-            POSTMORTEM_FIXTURES, docs_text, dense_vectors, strict=True
-        ):
-            point_id = str(uuid.uuid5(_POSTMORTEM_NAMESPACE, item["incident_id"]))
-            points.append(
-                models.PointStruct(
-                    id=point_id,
-                    vector={
-                        "dense": dense_vec,
-                        "sparse": models.Document(
-                            text=doc_text,
-                            model=_BM25_MODEL_NAME,
-                        ),
-                    },
-                    payload=dict(item),
-                )
+        points = [
+            models.PointStruct(
+                id=str(uuid.uuid5(_POSTMORTEM_NAMESPACE, item["incident_id"])),
+                vector={
+                    "dense": dense_vec,
+                    "sparse": models.Document(
+                        text=doc_text,
+                        model=_BM25_MODEL_NAME,
+                    ),
+                },
+                payload=dict(item),
             )
+            for item, doc_text, dense_vec in zip(
+                POSTMORTEM_FIXTURES, docs_text, dense_vectors, strict=True
+            )
+        ]
 
         await self._qdrant.upsert(
             collection_name=self._collection_name,
@@ -408,7 +360,7 @@ class KnowledgeBase:
         limit: int = 5,
     ) -> list[dict[str, Any]]:
         """Run hybrid dense + server-side BM25 search fused with RRF."""
-        dense_query = (await self._embeddings.embed_texts([query]))[0]
+        dense_query = (await self.embed_texts([query]))[0]
 
         conditions: list[models.Condition] = []
         if service_name:
@@ -471,55 +423,56 @@ class KnowledgeBase:
 
     async def _seed_neo4j_topology(self) -> None:
         assert self._neo4j_driver is not None
-        async with self._neo4j_driver.session() as session:
-            for svc, relations in _STATIC_SERVICE_TOPOLOGY.items():
-                await session.run(
-                    "MERGE (s:Service {name: $name})",
-                    name=svc,
-                )
-                for downstream in relations["downstream"]:
-                    await session.run(
-                        "MERGE (a:Service {name: $src}) "
-                        "MERGE (b:Service {name: $dst}) "
-                        "MERGE (a)-[:CALLS]->(b)",
-                        src=svc,
-                        dst=downstream,
-                    )
-                for datastore in relations["datastores"]:
-                    await session.run(
-                        "MERGE (a:Service {name: $src}) "
-                        "MERGE (d:Datastore {name: $ds}) "
-                        "MERGE (a)-[:USES_DATASTORE]->(d)",
-                        src=svc,
-                        ds=datastore,
-                    )
+        services = [{"name": svc} for svc in _STATIC_SERVICE_TOPOLOGY]
+        calls = [
+            {"src": svc, "dst": dst}
+            for svc, relations in _STATIC_SERVICE_TOPOLOGY.items()
+            for dst in relations["downstream"]
+        ]
+        datastores = [
+            {"src": svc, "ds": ds}
+            for svc, relations in _STATIC_SERVICE_TOPOLOGY.items()
+            for ds in relations["datastores"]
+        ]
+        await self._neo4j_driver.execute_query(
+            "UNWIND $services AS row MERGE (:Service {name: row.name})",
+            services=services,
+        )
+        await self._neo4j_driver.execute_query(
+            "UNWIND $calls AS row "
+            "MERGE (a:Service {name: row.src}) "
+            "MERGE (b:Service {name: row.dst}) "
+            "MERGE (a)-[:CALLS]->(b)",
+            calls=calls,
+        )
+        await self._neo4j_driver.execute_query(
+            "UNWIND $datastores AS row "
+            "MERGE (a:Service {name: row.src}) "
+            "MERGE (d:Datastore {name: row.ds}) "
+            "MERGE (a)-[:USES_DATASTORE]->(d)",
+            datastores=datastores,
+        )
         logger.info("neo4j_seed_complete event=service_topology_seeded")
 
     async def get_service_dependencies(self, service_name: str) -> dict[str, Any]:
         """Return upstream, downstream, and datastore dependencies for a service."""
         if self._neo4j_driver is not None:
-            async with self._neo4j_driver.session() as session:
-                up_res = await session.run(
-                    "MATCH (u:Service)-[:CALLS]->(s:Service {name: $name}) RETURN u.name AS name",
-                    name=service_name,
-                )
-                upstream = [record["name"] async for record in up_res]
-                down_res = await session.run(
-                    "MATCH (s:Service {name: $name})-[:CALLS]->(d:Service) RETURN d.name AS name",
-                    name=service_name,
-                )
-                downstream = [record["name"] async for record in down_res]
-                ds_res = await session.run(
-                    "MATCH (s:Service {name: $name})-[:USES_DATASTORE]->(ds:Datastore) RETURN ds.name AS name",
-                    name=service_name,
-                )
-                datastores = [record["name"] async for record in ds_res]
+            records, _, _ = await self._neo4j_driver.execute_query(
+                "OPTIONAL MATCH (s:Service {name: $name}) "
+                "RETURN "
+                "  CASE WHEN s IS NULL THEN [] ELSE [(u:Service)-[:CALLS]->(s) | u.name] END AS upstream, "
+                "  CASE WHEN s IS NULL THEN [] ELSE [(s)-[:CALLS]->(d:Service) | d.name] END AS downstream, "
+                "  CASE WHEN s IS NULL THEN [] ELSE [(s)-[:USES_DATASTORE]->(ds:Datastore) | ds.name] END AS datastores",
+                name=service_name,
+                routing_=RoutingControl.READ,
+            )
+            record = records[0] if records else None
             return {
                 "service_name": service_name,
                 "source": "neo4j",
-                "upstream": sorted(upstream),
-                "downstream": sorted(downstream),
-                "datastores": sorted(datastores),
+                "upstream": sorted(record["upstream"]) if record else [],
+                "downstream": sorted(record["downstream"]) if record else [],
+                "datastores": sorted(record["datastores"]) if record else [],
             }
 
         entry = _STATIC_SERVICE_TOPOLOGY.get(

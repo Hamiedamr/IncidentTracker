@@ -1,10 +1,8 @@
-from __future__ import annotations
+from typing import Annotated, Any
 
-import json
-from typing import Any
-
+import orjson
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from knowledge_base import KnowledgeBase
 
@@ -161,75 +159,53 @@ _DETERMINISTIC_DEPLOYMENTS: dict[str, list[dict[str, str]]] = {
 }
 
 
-class SearchPostmortemsInput(BaseModel):
-    query: str = Field(min_length=1, description="Incident symptoms, error string, or root cause query.")
-    service_name: str | None = Field(default=None, description="Optional exact service name filter.")
-    severity: str | None = Field(default=None, description="Optional exact severity filter (e.g., SEV-1).")
-    limit: int = Field(default=5, ge=1, le=10, description="Maximum number of ranked matches to return.")
-
-
-class QueryLogsInput(BaseModel):
-    service_name: str = Field(min_length=1, description="Target service name to inspect read-only logs for.")
-    keyword: str | None = Field(default=None, description="Optional case-insensitive substring filter.")
-    limit: int = Field(default=20, ge=1, le=100, description="Maximum log lines to return.")
-    include_verbose_dump: bool = Field(
-        default=False,
-        description="Set true to include full diagnostic stack/trace dump for deep forensics.",
-    )
-
-
-class GetMetricsInput(BaseModel):
-    service_name: str = Field(min_length=1, description="Target service name to read metrics for.")
-    window_minutes: int = Field(default=30, ge=5, le=1440, description="Lookback window in minutes.")
-
-
-class InspectDeploymentsInput(BaseModel):
-    service_name: str = Field(min_length=1, description="Target service name to inspect recent deployments for.")
-    limit: int = Field(default=5, ge=1, le=20, description="Maximum number of revisions to return.")
-
-
-class GetDependenciesInput(BaseModel):
-    service_name: str = Field(min_length=1, description="Target service name to query dependency topology for.")
-
-
 def parse_citations_from_tool_output(tool_name: str, content: str) -> list[dict[str, Any]]:
     """Extract structured post-mortem citations from search_incident_postmortems output."""
     if tool_name != "search_incident_postmortems":
         return []
     try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, TypeError):
+        parsed = orjson.loads(content)
+    except (orjson.JSONDecodeError, TypeError):
         return []
 
-    raw_matches = parsed.get("matches")
+    raw_matches = parsed.get("matches") if isinstance(parsed, dict) else None
     if not isinstance(raw_matches, list):
         return []
 
-    citations: list[dict[str, Any]] = []
-    for item in raw_matches:
-        if not isinstance(item, dict):
-            continue
-        citations.append(
-            {
-                "incident_id": str(item.get("incident_id", "")),
-                "severity": str(item.get("severity", "")),
-                "rrf_score": float(item.get("rrf_score", 0.0)),
-                "root_cause": str(item.get("root_cause", "")),
-                "remediation": str(item.get("remediation", "")),
-            }
-        )
-    return citations
+    return [
+        {
+            "incident_id": str(item.get("incident_id", "")),
+            "severity": str(item.get("severity", "")),
+            "rrf_score": float(item.get("rrf_score", 0.0)),
+            "root_cause": str(item.get("root_cause", "")),
+            "remediation": str(item.get("remediation", "")),
+        }
+        for item in raw_matches
+        if isinstance(item, dict)
+    ]
 
 
 def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
     """Create the read-only, idempotent forensic tool suite bound to KnowledgeBase."""
 
-    @tool("search_incident_postmortems", args_schema=SearchPostmortemsInput)
+    @tool("search_incident_postmortems")
     async def search_incident_postmortems(
-        query: str,
-        service_name: str | None = None,
-        severity: str | None = None,
-        limit: int = 5,
+        query: Annotated[
+            str,
+            Field(min_length=1, description="Incident symptoms, error string, or root cause query."),
+        ],
+        service_name: Annotated[
+            str | None,
+            Field(description="Optional exact service name filter."),
+        ] = None,
+        severity: Annotated[
+            str | None,
+            Field(description="Optional exact severity filter (e.g., SEV-1)."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=10, description="Maximum number of ranked matches to return."),
+        ] = 5,
     ) -> str:
         """Search historical incident post-mortems via hybrid dense + BM25 RRF retrieval."""
         matches = await kb.search_postmortems(
@@ -238,22 +214,33 @@ def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
             severity=severity,
             limit=limit,
         )
-        return json.dumps(
+        return orjson.dumps(
             {
                 "query": query,
                 "filters": {"service_name": service_name, "severity": severity},
                 "ranking_note": "RRF scores reflect within-query rank fusion order only, not cross-query confidence.",
                 "matches": matches,
-            },
-            ensure_ascii=True,
-        )
+            }
+        ).decode()
 
-    @tool("query_service_logs", args_schema=QueryLogsInput)
+    @tool("query_service_logs")
     async def query_service_logs(
-        service_name: str,
-        keyword: str | None = None,
-        limit: int = 20,
-        include_verbose_dump: bool = False,
+        service_name: Annotated[
+            str,
+            Field(min_length=1, description="Target service name to inspect read-only logs for."),
+        ],
+        keyword: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive substring filter."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=100, description="Maximum log lines to return."),
+        ] = 20,
+        include_verbose_dump: Annotated[
+            bool,
+            Field(description="Set true to include full diagnostic stack/trace dump for deep forensics."),
+        ] = False,
     ) -> str:
         """Query deterministic read-only service logs for forensic investigation."""
         entries = list(_DETERMINISTIC_LOGS.get(service_name, []))
@@ -278,12 +265,18 @@ def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
             ]
             payload["verbose_dump"] = "\n".join(lines)
 
-        return json.dumps(payload, ensure_ascii=True)
+        return orjson.dumps(payload).decode()
 
-    @tool("get_service_metrics", args_schema=GetMetricsInput)
+    @tool("get_service_metrics")
     async def get_service_metrics(
-        service_name: str,
-        window_minutes: int = 30,
+        service_name: Annotated[
+            str,
+            Field(min_length=1, description="Target service name to read metrics for."),
+        ],
+        window_minutes: Annotated[
+            int,
+            Field(ge=5, le=1440, description="Lookback window in minutes."),
+        ] = 30,
     ) -> str:
         """Read deterministic service health metrics (CPU, memory, latency, pool saturation)."""
         metrics = _DETERMINISTIC_METRICS.get(
@@ -299,35 +292,44 @@ def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
                 "db_pool_waiting": 0,
             },
         )
-        return json.dumps(
+        return orjson.dumps(
             {
                 "service_name": service_name,
                 "window_minutes": window_minutes,
                 "metrics": metrics,
-            },
-            ensure_ascii=True,
-        )
+            }
+        ).decode()
 
-    @tool("inspect_recent_deployments", args_schema=InspectDeploymentsInput)
+    @tool("inspect_recent_deployments")
     async def inspect_recent_deployments(
-        service_name: str,
-        limit: int = 5,
+        service_name: Annotated[
+            str,
+            Field(min_length=1, description="Target service name to inspect recent deployments for."),
+        ],
+        limit: Annotated[
+            int,
+            Field(ge=1, le=20, description="Maximum number of revisions to return."),
+        ] = 5,
     ) -> str:
         """Inspect recent read-only deployment revisions and config rollouts for a service."""
         revisions = list(_DETERMINISTIC_DEPLOYMENTS.get(service_name, []))[:limit]
-        return json.dumps(
+        return orjson.dumps(
             {
                 "service_name": service_name,
                 "deployments": revisions,
-            },
-            ensure_ascii=True,
-        )
+            }
+        ).decode()
 
-    @tool("get_service_dependencies", args_schema=GetDependenciesInput)
-    async def get_service_dependencies(service_name: str) -> str:
+    @tool("get_service_dependencies")
+    async def get_service_dependencies(
+        service_name: Annotated[
+            str,
+            Field(min_length=1, description="Target service name to query dependency topology for."),
+        ],
+    ) -> str:
         """Look up upstream callers, downstream callees, and datastores for a service."""
         deps = await kb.get_service_dependencies(service_name)
-        return json.dumps(deps, ensure_ascii=True)
+        return orjson.dumps(deps).decode()
 
     return [
         search_incident_postmortems,

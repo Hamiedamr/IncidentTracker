@@ -1,7 +1,4 @@
-from __future__ import annotations
-
-from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -10,21 +7,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _FORBIDDEN_CONTAINER_HOSTS: frozenset[str] = frozenset(
     {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 )
-
-_DEFAULT_VALUES: dict[str, object] = {
-    "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
-    "OPENROUTER_DATA_COLLECTION": "deny",
-    "OPENROUTER_REQUIRE_ZDR": False,
-    "GRAPH_RAG_ENABLED": False,
-    "MAX_ALERT_CHARS": 20000,
-    "MAX_TOOL_OUTPUT_CHARS": 12000,
-    "MODEL_CALL_RUN_LIMIT": 15,
-    "TOOL_CALL_RUN_LIMIT": 20,
-    "HF_HUB_OFFLINE": 1,
-    "TRANSFORMERS_OFFLINE": 1,
-    "TIKTOKEN_CACHE_DIR": "/opt/tiktoken_cache",
-    "LANGGRAPH_STRICT_MSGPACK": True,
-}
 
 
 def _validate_non_local_url(raw_url: str, field_name: str) -> str:
@@ -44,6 +26,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=None,
+        env_ignore_empty=True,
         case_sensitive=True,
         extra="ignore",
     )
@@ -99,31 +82,9 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _empty_optional_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and value.strip() == "":
+    def _whitespace_optional_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
             return None
-        return value
-
-    @field_validator(
-        "OPENROUTER_BASE_URL",
-        "OPENROUTER_DATA_COLLECTION",
-        "OPENROUTER_REQUIRE_ZDR",
-        "GRAPH_RAG_ENABLED",
-        "MAX_ALERT_CHARS",
-        "MAX_TOOL_OUTPUT_CHARS",
-        "MODEL_CALL_RUN_LIMIT",
-        "TOOL_CALL_RUN_LIMIT",
-        "HF_HUB_OFFLINE",
-        "TRANSFORMERS_OFFLINE",
-        "TIKTOKEN_CACHE_DIR",
-        "LANGGRAPH_STRICT_MSGPACK",
-        mode="before",
-    )
-    @classmethod
-    def _empty_defaulted_to_default(cls, value: object, info: object) -> object:
-        field_name = getattr(info, "field_name", "")
-        if isinstance(value, str) and value.strip() == "":
-            return _DEFAULT_VALUES[field_name]
         return value
 
     @field_validator("POSTGRES_PASSWORD")
@@ -164,14 +125,16 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _validate_cross_field_rules(self) -> Settings:
+    def _validate_cross_field_rules(self) -> Self:
         if self.GRAPH_RAG_ENABLED:
             if not self.NEO4J_URI or not self.NEO4J_USER or self.NEO4J_PASSWORD is None:
                 raise ValueError(
                     "NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD are required when GRAPH_RAG_ENABLED=true."
                 )
             if not self.NEO4J_PASSWORD.get_secret_value().strip():
-                raise ValueError("NEO4J_PASSWORD must not be empty when GRAPH_RAG_ENABLED=true.")
+                raise ValueError(
+                    "NEO4J_PASSWORD must not be empty when GRAPH_RAG_ENABLED=true."
+                )
 
         if self.is_openrouter_llm:
             key = self.effective_llm_api_key
@@ -186,10 +149,6 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "OPENROUTER_API_KEY (or EMBEDDING_API_KEY) is required when routing embeddings to openrouter.ai."
                 )
-
-        if not Path(self.TIKTOKEN_CACHE_DIR).exists():
-            # Allowed to be created/mounted in tests, but fail fast if explicitly misconfigured in production.
-            pass
 
         return self
 
