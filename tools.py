@@ -1,10 +1,20 @@
+from collections import Counter
 from typing import Annotated, Any
 
 import orjson
+from langchain.tools import ToolRuntime
 from langchain_core.tools import BaseTool, tool
+from langgraph.store.base import BaseStore
 from pydantic import Field
 
 from knowledge_base import KnowledgeBase
+from middleware import emit_custom_event, redact_and_budget, resolve_thread_id
+from state_store import (
+    SERVICE_NAME_PATTERN,
+    StateStore,
+    put_service_finding,
+    search_service_findings,
+)
 
 _DETERMINISTIC_LOGS: dict[str, list[dict[str, str]]] = {
     "payment-gateway": [
@@ -185,8 +195,16 @@ def parse_citations_from_tool_output(tool_name: str, content: str) -> list[dict[
     ]
 
 
-def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
-    """Create the read-only, idempotent forensic tool suite bound to KnowledgeBase."""
+def _require_store(runtime: ToolRuntime) -> BaseStore:
+    if runtime.store is None:
+        raise RuntimeError("Long-term memory store is not attached to the agent.")
+    return runtime.store
+
+
+def build_forensic_tools(
+    kb: KnowledgeBase, *, state_store: StateStore, max_finding_chars: int
+) -> list[BaseTool]:
+    """Create the forensic tool suite: read-only probes plus the agent's own findings memory."""
 
     @tool("search_incident_postmortems")
     async def search_incident_postmortems(
@@ -331,10 +349,126 @@ def build_forensic_tools(kb: KnowledgeBase) -> list[BaseTool]:
         deps = await kb.get_service_dependencies(service_name)
         return orjson.dumps(deps).decode()
 
+    @tool("recall_service_findings")
+    async def recall_service_findings(
+        service_name: Annotated[
+            str,
+            Field(pattern=SERVICE_NAME_PATTERN, description="Service to recall earlier triage findings for."),
+        ],
+        runtime: ToolRuntime,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=10, description="Maximum number of findings to return."),
+        ] = 5,
+    ) -> str:
+        """Recall root-cause hypotheses recorded by earlier investigations of a service, newest first."""
+        findings = await search_service_findings(
+            _require_store(runtime), service_name, limit=limit
+        )
+        return orjson.dumps(
+            {
+                "service_name": service_name,
+                "memory_note": "Findings are earlier agent hypotheses, not human-verified facts.",
+                "count": len(findings),
+                "findings": findings,
+            }
+        ).decode()
+
+    @tool("record_incident_finding")
+    async def record_incident_finding(
+        service_name: Annotated[
+            str,
+            Field(pattern=SERVICE_NAME_PATTERN, description="Service the finding is about."),
+        ],
+        root_cause_hypothesis: Annotated[
+            str,
+            Field(min_length=1, description="One-paragraph root cause hypothesis from this investigation."),
+        ],
+        evidence: Annotated[
+            list[str],
+            Field(min_length=1, max_length=10, description="Short evidence bullets (metric values, log lines, revisions)."),
+        ],
+        runtime: ToolRuntime,
+        related_incident_ids: Annotated[
+            list[str] | None,
+            Field(max_length=10, description="Historical incident IDs that matched, e.g. INC-2025-104."),
+        ] = None,
+    ) -> str:
+        """Save this investigation's finding for a service so later threads can recall it.
+
+        Writes only to the agent's own memory store, never to target systems.
+        Recording again for the same thread and service overwrites the earlier entry.
+        """
+        thread_id = resolve_thread_id(runtime)
+        counts: Counter[str] = Counter()
+        truncated = False
+        original_length = 0
+        final_length = 0
+
+        def _clean(text: str) -> str:
+            nonlocal truncated, original_length, final_length
+            result = redact_and_budget(text, max_chars=max_finding_chars)
+            counts.update(result.redaction_counts)
+            truncated = truncated or result.truncated
+            original_length += result.original_length
+            final_length += result.final_length
+            return result.text
+
+        value = {
+            "service_name": service_name,
+            "thread_id": thread_id,
+            "status": "unverified_hypothesis",
+            "root_cause_hypothesis": _clean(root_cause_hypothesis),
+            "evidence": [_clean(item) for item in evidence],
+            "related_incident_ids": [_clean(i) for i in (related_incident_ids or [])],
+        }
+        redaction_counts = dict(sorted(counts.items()))
+
+        if redaction_counts or truncated:
+            # Fail closed: no audit row, no memory write.
+            await state_store.record_redaction_audit(
+                thread_id=thread_id,
+                stage="memory_write",
+                tool_name="record_incident_finding",
+                redaction_counts=redaction_counts,
+                truncated=truncated,
+                original_length=original_length,
+                final_length=final_length,
+            )
+            emit_custom_event(
+                {
+                    "type": "governance_redaction",
+                    "stage": "memory_write",
+                    "tool_name": "record_incident_finding",
+                    "redaction_counts": redaction_counts,
+                    "truncated": truncated,
+                },
+                runtime,
+                thread_id,
+            )
+
+        key = await put_service_finding(
+            _require_store(runtime),
+            thread_id=thread_id,
+            service_name=service_name,
+            value=value,
+        )
+        return orjson.dumps(
+            {
+                "stored": True,
+                "service_name": service_name,
+                "key": key,
+                "redaction_counts": redaction_counts,
+                "truncated": truncated,
+            }
+        ).decode()
+
     return [
         search_incident_postmortems,
         query_service_logs,
         get_service_metrics,
         inspect_recent_deployments,
         get_service_dependencies,
+        recall_service_findings,
+        record_incident_finding,
     ]

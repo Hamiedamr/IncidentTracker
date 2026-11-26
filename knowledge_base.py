@@ -1,30 +1,19 @@
+import asyncio
 import logging
 import uuid
 from typing import Any
 
-import httpx
+from fastembed import SparseTextEmbedding, TextEmbedding
 from neo4j import AsyncDriver, AsyncGraphDatabase, RoutingControl
-from openai import (
-    APIConnectionError,
-    APITimeoutError,
-    AsyncOpenAI,
-    InternalServerError,
-    RateLimitError,
-)
 from qdrant_client import AsyncQdrantClient, models
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential_jitter,
-)
 
 from config import Settings
 
 logger = logging.getLogger(__name__)
 
 _POSTMORTEM_NAMESPACE = uuid.UUID("7f3c8b20-5c11-4d8e-9a4a-8d2f4e1c09a1")
-_BM25_MODEL_NAME = "qdrant/bm25"
+# Keep in sync with the model pre-download step in the Dockerfile.
+_SPARSE_MODEL_NAME = "Qdrant/bm25"
 
 POSTMORTEM_FIXTURES: tuple[dict[str, Any], ...] = (
     {
@@ -130,7 +119,7 @@ _STATIC_SERVICE_TOPOLOGY: dict[str, dict[str, list[str]]] = {
 
 
 class EmbeddingDimensionError(ValueError):
-    """Raised when an embedding vector length does not match EMBEDDING_DIMENSIONS."""
+    """Raised when an embedding vector length does not match the model's declared size."""
 
 
 class CollectionSchemaError(RuntimeError):
@@ -148,11 +137,17 @@ def _postmortem_to_text(item: dict[str, Any]) -> str:
 
 
 class KnowledgeBase:
-    """Manages Qdrant hybrid RAG (dense + server-side BM25 RRF) and optional Neo4j graph RAG."""
+    """Manages Qdrant hybrid RAG (local FastEmbed dense + BM25, RRF) and optional Neo4j graph RAG."""
 
     def __init__(self, app_settings: Settings) -> None:
         self._settings = app_settings
         self._collection_name = app_settings.QDRANT_COLLECTION_NAME
+        # Raises ValueError for model names FastEmbed does not support.
+        self._dense_dimensions = TextEmbedding.get_embedding_size(
+            app_settings.EMBEDDING_MODEL_NAME
+        )
+        self._dense_model: TextEmbedding | None = None
+        self._sparse_model: SparseTextEmbedding | None = None
         qdrant_api_key = (
             app_settings.QDRANT_API_KEY.get_secret_value()
             if app_settings.QDRANT_API_KEY is not None
@@ -162,18 +157,6 @@ class KnowledgeBase:
             url=app_settings.QDRANT_URL,
             api_key=qdrant_api_key,
             timeout=30,
-        )
-        embedding_key = (
-            app_settings.effective_embedding_api_key.get_secret_value()
-            if app_settings.effective_embedding_api_key is not None
-            else "airgapped-local"
-        )
-        normalized_base = app_settings.effective_embedding_base_url.rstrip("/") + "/"
-        self._openai = AsyncOpenAI(
-            base_url=normalized_base,
-            api_key=embedding_key,
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            max_retries=0,
         )
         self._neo4j_driver: AsyncDriver | None = None
         if app_settings.GRAPH_RAG_ENABLED:
@@ -188,58 +171,78 @@ class KnowledgeBase:
                 ),
             )
 
-    @retry(
-        retry=retry_if_exception_type(
-            (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError)
-        ),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential_jitter(initial=0.5, max=8.0),
-        reraise=True,
-    )
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Embed texts using OpenAI-compatible SDK, sorting by index and validating dimensions."""
-        if not texts:
-            return []
-
-        kwargs: dict[str, Any] = {
-            "model": self._settings.EMBEDDING_MODEL_NAME,
-            "input": texts,
+    def _load_models(self) -> tuple[TextEmbedding, SparseTextEmbedding]:
+        options: dict[str, Any] = {
+            "cache_dir": self._settings.FASTEMBED_CACHE_DIR,
+            "local_files_only": self._settings.FASTEMBED_LOCAL_FILES_ONLY,
         }
-        if self._settings.is_openrouter_embedding:
-            kwargs["extra_body"] = {
-                "provider": {
-                    "data_collection": self._settings.OPENROUTER_DATA_COLLECTION,
-                    "zdr": self._settings.OPENROUTER_REQUIRE_ZDR,
-                }
-            }
+        dense = TextEmbedding(self._settings.EMBEDDING_MODEL_NAME, **options)
+        sparse = SparseTextEmbedding(_SPARSE_MODEL_NAME, **options)
+        return dense, sparse
 
-        response = await self._openai.embeddings.create(**kwargs)
-        if len(response.data) != len(texts):
-            raise RuntimeError(
-                "Embedding response data count did not match input batch length."
+    def _require_models(self) -> tuple[TextEmbedding, SparseTextEmbedding]:
+        if self._dense_model is None or self._sparse_model is None:
+            raise RuntimeError("KnowledgeBase.initialize() must run before embedding.")
+        return self._dense_model, self._sparse_model
+
+    def _check_dense(self, vector: Any) -> list[float]:
+        values = [float(x) for x in vector]
+        if len(values) != self._dense_dimensions:
+            raise EmbeddingDimensionError(
+                f"Embedding dimension mismatch: expected {self._dense_dimensions}, got {len(values)}."
             )
+        return values
 
-        sorted_items = sorted(response.data, key=lambda item: item.index)
-        vectors: list[list[float]] = []
-        expected_dims = self._settings.EMBEDDING_DIMENSIONS
-        for item in sorted_items:
-            vec = [float(x) for x in item.embedding]
-            if len(vec) != expected_dims:
-                raise EmbeddingDimensionError(
-                    f"Embedding dimension mismatch: expected {expected_dims}, got {len(vec)}."
-                )
-            vectors.append(vec)
-        return vectors
+    @staticmethod
+    def _to_sparse_vector(embedding: Any) -> models.SparseVector:
+        return models.SparseVector(
+            indices=embedding.indices.tolist(),
+            values=embedding.values.tolist(),
+        )
+
+    def _embed_documents_sync(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], list[models.SparseVector]]:
+        dense_model, sparse_model = self._require_models()
+        dense = [self._check_dense(v) for v in dense_model.passage_embed(texts)]
+        sparse = [self._to_sparse_vector(e) for e in sparse_model.embed(texts)]
+        if len(dense) != len(texts) or len(sparse) != len(texts):
+            raise RuntimeError("Embedding output count did not match input batch length.")
+        return dense, sparse
+
+    def _embed_query_sync(self, text: str) -> tuple[list[float], models.SparseVector]:
+        dense_model, sparse_model = self._require_models()
+        dense = self._check_dense(next(iter(dense_model.query_embed(text))))
+        sparse = self._to_sparse_vector(next(iter(sparse_model.query_embed(text))))
+        return dense, sparse
+
+    async def embed_documents(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], list[models.SparseVector]]:
+        """Embed passages locally (dense + BM25) off the event loop."""
+        if not texts:
+            return [], []
+        return await asyncio.to_thread(self._embed_documents_sync, texts)
+
+    async def embed_query(self, text: str) -> tuple[list[float], models.SparseVector]:
+        """Embed a search query locally (dense + BM25) off the event loop."""
+        return await asyncio.to_thread(self._embed_query_sync, text)
 
     async def initialize(self) -> None:
-        """Validate or create Qdrant collection, seed post-mortems, and optionally seed Neo4j."""
+        """Load embedding models, validate or create the collection, seed fixtures."""
+        self._dense_model, self._sparse_model = await asyncio.to_thread(self._load_models)
+        logger.info(
+            "embedding_models_loaded event=fastembed_ready dense_model=%s dense_dimensions=%d sparse_model=%s",
+            self._settings.EMBEDDING_MODEL_NAME,
+            self._dense_dimensions,
+            _SPARSE_MODEL_NAME,
+        )
         await self._ensure_collection()
         await self._seed_postmortems()
         if self._neo4j_driver is not None:
             await self._seed_neo4j_topology()
 
     async def close(self) -> None:
-        await self._openai.close()
         await self._qdrant.close()
         if self._neo4j_driver is not None:
             await self._neo4j_driver.close()
@@ -253,10 +256,6 @@ class KnowledgeBase:
         if self._neo4j_driver is not None:
             await self._neo4j_driver.verify_connectivity()
 
-    async def get_point_count(self) -> int:
-        info = await self._qdrant.get_collection(self._collection_name)
-        return int(info.points_count or 0)
-
     async def _ensure_collection(self) -> None:
         if await self._qdrant.collection_exists(self._collection_name):
             info = await self._qdrant.get_collection(self._collection_name)
@@ -266,9 +265,11 @@ class KnowledgeBase:
                     f"Existing Qdrant collection '{self._collection_name}' is missing named 'dense' vector."
                 )
             dense_cfg = vectors_cfg["dense"]
-            if dense_cfg.size != self._settings.EMBEDDING_DIMENSIONS:
+            if dense_cfg.size != self._dense_dimensions:
                 raise CollectionSchemaError(
-                    f"Collection 'dense' size {dense_cfg.size} does not match EMBEDDING_DIMENSIONS={self._settings.EMBEDDING_DIMENSIONS}."
+                    f"Collection 'dense' size {dense_cfg.size} does not match "
+                    f"{self._settings.EMBEDDING_MODEL_NAME} ({self._dense_dimensions} dimensions). "
+                    "Use a new QDRANT_COLLECTION_NAME or recreate the Qdrant volume."
                 )
             if dense_cfg.distance != models.Distance.COSINE:
                 raise CollectionSchemaError(
@@ -293,7 +294,7 @@ class KnowledgeBase:
             collection_name=self._collection_name,
             vectors_config={
                 "dense": models.VectorParams(
-                    size=self._settings.EMBEDDING_DIMENSIONS,
+                    size=self._dense_dimensions,
                     distance=models.Distance.COSINE,
                 )
             },
@@ -316,27 +317,21 @@ class KnowledgeBase:
         logger.info(
             "qdrant_collection_created event=collection_created collection=%s dimensions=%d",
             self._collection_name,
-            self._settings.EMBEDDING_DIMENSIONS,
+            self._dense_dimensions,
         )
 
     async def _seed_postmortems(self) -> None:
         docs_text = [_postmortem_to_text(item) for item in POSTMORTEM_FIXTURES]
-        dense_vectors = await self.embed_texts(docs_text)
+        dense_vectors, sparse_vectors = await self.embed_documents(docs_text)
 
         points = [
             models.PointStruct(
                 id=str(uuid.uuid5(_POSTMORTEM_NAMESPACE, item["incident_id"])),
-                vector={
-                    "dense": dense_vec,
-                    "sparse": models.Document(
-                        text=doc_text,
-                        model=_BM25_MODEL_NAME,
-                    ),
-                },
+                vector={"dense": dense_vec, "sparse": sparse_vec},
                 payload=dict(item),
             )
-            for item, doc_text, dense_vec in zip(
-                POSTMORTEM_FIXTURES, docs_text, dense_vectors, strict=True
+            for item, dense_vec, sparse_vec in zip(
+                POSTMORTEM_FIXTURES, dense_vectors, sparse_vectors, strict=True
             )
         ]
 
@@ -359,8 +354,8 @@ class KnowledgeBase:
         severity: str | None = None,
         limit: int = 5,
     ) -> list[dict[str, Any]]:
-        """Run hybrid dense + server-side BM25 search fused with RRF."""
-        dense_query = (await self.embed_texts([query]))[0]
+        """Run hybrid dense + BM25 search fused with RRF."""
+        dense_query, sparse_query = await self.embed_query(query)
 
         conditions: list[models.Condition] = []
         if service_name:
@@ -390,10 +385,7 @@ class KnowledgeBase:
                     limit=prefetch_limit,
                 ),
                 models.Prefetch(
-                    query=models.Document(
-                        text=query,
-                        model=_BM25_MODEL_NAME,
-                    ),
+                    query=sparse_query,
                     using="sparse",
                     filter=typed_filter,
                     limit=prefetch_limit,

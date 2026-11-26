@@ -7,9 +7,9 @@ import re
 from typing import Any, override
 
 import orjson
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
 from langgraph.config import get_config, get_stream_writer
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -273,7 +273,7 @@ def _tool_content_to_text(content: Any) -> str:
     return orjson.dumps(content, default=str).decode()
 
 
-def _resolve_thread_id(runtime: Any = None) -> str:
+def resolve_thread_id(runtime: Any = None) -> str:
     cfg = getattr(runtime, "config", None)
     if not isinstance(cfg, dict):
         try:
@@ -286,6 +286,21 @@ def _resolve_thread_id(runtime: Any = None) -> str:
     return "unknown"
 
 
+def emit_custom_event(payload: dict[str, Any], runtime: Any, thread_id: str) -> None:
+    writer = getattr(runtime, "stream_writer", None)
+    if writer is not None:
+        writer(payload)
+        return
+    try:
+        get_stream_writer()(payload)
+    except RuntimeError:
+        logger.warning(
+            "stream_writer_unavailable thread_id=%s event=%s",
+            thread_id,
+            payload.get("type", "unknown"),
+        )
+
+
 class IncidentGovernanceMiddleware(AgentMiddleware):
     """Outermost middleware enforcing tool-output redaction, budgeting, and fail-closed auditing."""
 
@@ -293,19 +308,6 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
         super().__init__()
         self._state_store = state_store
         self._max_tool_output_chars = max_tool_output_chars
-
-    @override
-    async def abefore_model(
-        self, state: Any, runtime: Runtime[Any]
-    ) -> dict[str, Any] | None:
-        thread_id = _resolve_thread_id(runtime)
-        messages = state.get("messages", []) if isinstance(state, dict) else []
-        logger.info(
-            "agent_before_model thread_id=%s event=before_model message_count=%d",
-            thread_id,
-            len(messages),
-        )
-        return None
 
     async def _sanitize_tool_message(
         self,
@@ -329,25 +331,17 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
                 original_length=result.original_length,
                 final_length=result.final_length,
             )
-            payload = {
-                "type": "governance_redaction",
-                "stage": "tool_output",
-                "tool_name": tool_name,
-                "redaction_counts": result.redaction_counts,
-                "truncated": result.truncated,
-            }
-            writer = getattr(runtime, "stream_writer", None)
-            if writer is not None:
-                writer(payload)
-            else:
-                try:
-                    get_stream_writer()(payload)
-                except RuntimeError:
-                    logger.warning(
-                        "stream_writer_unavailable thread_id=%s event=governance_redaction tool_name=%s",
-                        thread_id,
-                        tool_name,
-                    )
+            emit_custom_event(
+                {
+                    "type": "governance_redaction",
+                    "stage": "tool_output",
+                    "tool_name": tool_name,
+                    "redaction_counts": result.redaction_counts,
+                    "truncated": result.truncated,
+                },
+                runtime,
+                thread_id,
+            )
 
             logger.info(
                 "tool_output_sanitized thread_id=%s event=governance_redaction tool_name=%s original_length=%d final_length=%d truncated=%s counts=%s",
@@ -369,7 +363,7 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
         tool_name = str(request.tool_call.get("name", "unknown"))
-        thread_id = _resolve_thread_id(request.runtime)
+        thread_id = resolve_thread_id(request.runtime)
         outcome = await handler(request)
 
         match outcome:
@@ -392,3 +386,83 @@ class IncidentGovernanceMiddleware(AgentMiddleware):
                 return replace(outcome, update=update_copy)
             case _:
                 return outcome
+
+
+class IncidentSummarizationMiddleware(SummarizationMiddleware):
+    """Compacts long threads; the model-written summary is redacted before it replaces history.
+
+    The parent class picks a cutoff that never separates an AIMessage's tool_calls
+    from their ToolMessages, and tags the summary call TAG_NOSTREAM so summary
+    tokens never reach the SSE token stream.
+    """
+
+    def __init__(self, *, state_store: StateStore, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._state_store = state_store
+
+    async def _redact_summary(
+        self, message: HumanMessage, thread_id: str, runtime: Any
+    ) -> HumanMessage:
+        result = redact_and_budget(_tool_content_to_text(message.content))
+        if not result.changed:
+            return message
+        # Fail closed: an audit failure aborts the run before the summary enters state.
+        await self._state_store.record_redaction_audit(
+            thread_id=thread_id,
+            stage="summary",
+            tool_name=None,
+            redaction_counts=result.redaction_counts,
+            truncated=result.truncated,
+            original_length=result.original_length,
+            final_length=result.final_length,
+        )
+        emit_custom_event(
+            {
+                "type": "governance_redaction",
+                "stage": "summary",
+                "tool_name": None,
+                "redaction_counts": result.redaction_counts,
+                "truncated": result.truncated,
+            },
+            runtime,
+            thread_id,
+        )
+        return message.model_copy(update={"content": result.text})
+
+    @override
+    async def abefore_model(
+        self, state: Any, runtime: Runtime[Any]
+    ) -> dict[str, Any] | None:
+        update = await super().abefore_model(state, runtime)
+        if update is None:
+            return None
+
+        thread_id = resolve_thread_id(runtime)
+        rewritten: list[Any] = []
+        for msg in update["messages"]:
+            if (
+                isinstance(msg, HumanMessage)
+                and msg.additional_kwargs.get("lc_source") == "summarization"
+            ):
+                msg = await self._redact_summary(msg, thread_id, runtime)
+            rewritten.append(msg)
+
+        # Everything except the RemoveMessage marker and the summary itself was kept.
+        kept_messages = sum(1 for m in rewritten if not isinstance(m, RemoveMessage)) - 1
+        summarized_messages = len(state["messages"]) - kept_messages
+        emit_custom_event(
+            {
+                "type": "context_summarized",
+                "summarized_messages": summarized_messages,
+                "kept_messages": kept_messages,
+            },
+            runtime,
+            thread_id,
+        )
+        logger.info(
+            "context_summarized thread_id=%s event=context_summarized summarized_messages=%d kept_messages=%d",
+            thread_id,
+            summarized_messages,
+            kept_messages,
+        )
+        return {"messages": rewritten}

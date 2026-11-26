@@ -31,9 +31,6 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    POSTGRES_USER: str = Field(min_length=1)
-    POSTGRES_PASSWORD: SecretStr
-    POSTGRES_DB: str = Field(min_length=1)
     POSTGRES_DSN: SecretStr
 
     QDRANT_URL: str = Field(min_length=1)
@@ -51,22 +48,23 @@ class Settings(BaseSettings):
     OPENROUTER_REQUIRE_ZDR: bool = False
 
     LLM_MODEL_NAME: str = Field(min_length=1)
-    EMBEDDING_MODEL_NAME: str = Field(min_length=1)
-    EMBEDDING_DIMENSIONS: int = Field(gt=0)
-
     LLM_BASE_URL: str | None = None
-    EMBEDDING_BASE_URL: str | None = None
     LLM_API_KEY: SecretStr | None = None
-    EMBEDDING_API_KEY: SecretStr | None = None
+
+    # Local FastEmbed (ONNX) models; the Docker build pre-downloads them.
+    EMBEDDING_MODEL_NAME: str = Field(min_length=1)
+    FASTEMBED_CACHE_DIR: str = Field(default="/opt/fastembed_cache", min_length=1)
+    FASTEMBED_LOCAL_FILES_ONLY: bool = True
 
     MAX_ALERT_CHARS: int = Field(default=20000, gt=0)
     MAX_TOOL_OUTPUT_CHARS: int = Field(default=12000, gt=100)
     MODEL_CALL_RUN_LIMIT: int = Field(default=15, gt=0)
     TOOL_CALL_RUN_LIMIT: int = Field(default=20, gt=0)
 
-    HF_HUB_OFFLINE: int = 1
-    TRANSFORMERS_OFFLINE: int = 1
-    TIKTOKEN_CACHE_DIR: str = "/opt/tiktoken_cache"
+    SUMMARIZATION_TRIGGER_TOKENS: int = Field(default=16000, gt=0)
+    SUMMARIZATION_KEEP_TOKENS: int = Field(default=6000, gt=0)
+    MAX_FINDING_CHARS: int = Field(default=2000, gt=100)
+
     LANGGRAPH_STRICT_MSGPACK: bool = True
 
     @field_validator(
@@ -76,22 +74,13 @@ class Settings(BaseSettings):
         "NEO4J_PASSWORD",
         "OPENROUTER_API_KEY",
         "LLM_BASE_URL",
-        "EMBEDDING_BASE_URL",
         "LLM_API_KEY",
-        "EMBEDDING_API_KEY",
         mode="before",
     )
     @classmethod
     def _whitespace_optional_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
-        return value
-
-    @field_validator("POSTGRES_PASSWORD")
-    @classmethod
-    def _non_empty_pg_password(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().strip():
-            raise ValueError("POSTGRES_PASSWORD must not be empty.")
         return value
 
     @field_validator("POSTGRES_DSN")
@@ -143,12 +132,10 @@ class Settings(BaseSettings):
                     "OPENROUTER_API_KEY (or LLM_API_KEY) is required when routing LLM calls to openrouter.ai."
                 )
 
-        if self.is_openrouter_embedding:
-            key = self.effective_embedding_api_key
-            if key is None or not key.get_secret_value().strip():
-                raise ValueError(
-                    "OPENROUTER_API_KEY (or EMBEDDING_API_KEY) is required when routing embeddings to openrouter.ai."
-                )
+        if self.SUMMARIZATION_KEEP_TOKENS >= self.SUMMARIZATION_TRIGGER_TOKENS:
+            raise ValueError(
+                "SUMMARIZATION_KEEP_TOKENS must be lower than SUMMARIZATION_TRIGGER_TOKENS."
+            )
 
         return self
 
@@ -157,25 +144,12 @@ class Settings(BaseSettings):
         return (self.LLM_BASE_URL or self.OPENROUTER_BASE_URL).strip()
 
     @property
-    def effective_embedding_base_url(self) -> str:
-        return (self.EMBEDDING_BASE_URL or self.OPENROUTER_BASE_URL).strip()
-
-    @property
     def effective_llm_api_key(self) -> SecretStr | None:
         return self.LLM_API_KEY or self.OPENROUTER_API_KEY
 
     @property
-    def effective_embedding_api_key(self) -> SecretStr | None:
-        return self.EMBEDDING_API_KEY or self.OPENROUTER_API_KEY
-
-    @property
     def is_openrouter_llm(self) -> bool:
         host = (urlparse(self.effective_llm_base_url).hostname or "").lower()
-        return host == "openrouter.ai" or host.endswith(".openrouter.ai")
-
-    @property
-    def is_openrouter_embedding(self) -> bool:
-        host = (urlparse(self.effective_embedding_base_url).hostname or "").lower()
         return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 

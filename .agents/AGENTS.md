@@ -15,8 +15,8 @@ Module 1: Incident Triage and Log Forensics Agent
 ## 1. Purpose and Scope
 
 - **Objective:** Maintain a production-grade, read-only incident triage agent built with FastAPI, LangChain v1, PostgreSQL 17, Qdrant (optional Neo4j graph RAG), and a single-file SSE console, orchestrated with Docker Compose.
-- **Inference:** OpenRouter for chat completion and embeddings by default; switchable to air-gapped OpenAI-compatible servers (vLLM, llama.cpp, Infinity) through configuration only, with no code changes.
-- **In scope:** Alert ingestion, redaction, read-only forensic tooling, hybrid RAG over historical post-mortems, streamed investigation output, checkpointed thread history, governance auditing.
+- **Inference:** OpenRouter for chat completion by default; switchable to air-gapped OpenAI-compatible servers (vLLM, llama.cpp) through configuration only, with no code changes. Embeddings (dense and BM25 sparse) run locally with FastEmbed ONNX models baked into the image.
+- **In scope:** Alert ingestion, redaction, read-only forensic tooling, hybrid RAG over historical post-mortems, streamed investigation output, checkpointed thread history, context summarization, cross-thread findings memory, governance auditing.
 - **Out of scope:** Any mutating infrastructure action (database DDL/DML against target systems, container/pod restarts, Git rollbacks, PR merges), multi-agent orchestration, and frontend build pipelines.
 
 ---
@@ -28,18 +28,18 @@ Flat-file layout. One responsibility per file. Do not add directories or new top
 | File | Responsibility | Allowed Modifications |
 | :--- | :--- | :--- |
 | `docker-compose.yml` | Orchestration of `agent`, `postgres`, `qdrant`, optional `neo4j` (profile `graph-rag`); health checks, networks, named volumes. | Service wiring, resource limits, health check tuning, air-gapped overlay profiles. |
-| `Dockerfile` | Reproducible agent image, non-root user, offline caches. | Dependency install hygiene, build stages, hardening. |
+| `Dockerfile` | Reproducible agent image, non-root user, baked FastEmbed model cache. | Dependency install hygiene, build stages, hardening. |
 | `.dockerignore` | Excludes `.env`, caches, `.git`, temporary artifacts from build context. | Additional exclusions. |
 | `.env.example` | Every variable from Section 3.2 with safe placeholders. | Keep synchronized with `config.py`. |
 | `requirements.txt` | Exact-pinned dependencies for deterministic and offline builds. | Version bumps, audits. |
 | `schema.sql` | Application-owned DDL: `redaction_audit_log` and its indexes. LangGraph tables are created by `setup()`, never here. | Audit table evolution, indexes. |
 | `config.py` | Typed settings (single reader of environment variables), validation, budget ceilings. | New flags, validation rules. |
-| `state_store.py` | Async PostgreSQL pool, `AsyncPostgresSaver`, `AsyncPostgresStore`, audit log writer. | Pool tuning, checkpoint/store helpers, audit writers. |
-| `knowledge_base.py` | Embedding client, Qdrant collection bootstrap and validation, idempotent seeding, hybrid RRF retrieval, optional Neo4j lookups. | Retrieval tuning, payload indexes, Neo4j adapters. |
-| `middleware.py` | Redaction engine, IP classification, head/tail budgeting, `IncidentGovernanceMiddleware`, governance stream events. | Redaction patterns, budget rules, governance events. |
-| `tools.py` | Read-only forensic tools over `knowledge_base.py` and offline deterministic fixtures. | New read-only adapters (Loki, ClickHouse, GitLab). |
+| `state_store.py` | Async PostgreSQL pool, `AsyncPostgresSaver`, `AsyncPostgresStore` findings-memory helpers, audit log writer. | Pool tuning, checkpoint/store helpers, audit writers. |
+| `knowledge_base.py` | Local FastEmbed dense and BM25 embedding, Qdrant collection bootstrap and validation, idempotent seeding, hybrid RRF retrieval, optional Neo4j lookups. | Retrieval tuning, payload indexes, Neo4j adapters. |
+| `middleware.py` | Redaction engine, IP classification, head/tail budgeting, `IncidentGovernanceMiddleware`, `IncidentSummarizationMiddleware`, governance stream events. | Redaction patterns, budget rules, governance events. |
+| `tools.py` | Read-only forensic tools over `knowledge_base.py` and offline deterministic fixtures, plus findings-memory tools over the agent's own store. | New read-only adapters (Loki, ClickHouse, GitLab). |
 | `agent.py` | Chat model wiring, system prompt, middleware stack order, checkpointer/store attachment, compiled graph. | Prompt refinement, middleware ordering, limits. |
-| `main.py` | FastAPI lifespan, ingress redaction call, SSE endpoint, history endpoint, static UI. | Endpoint hardening, SSE mapping, observability. |
+| `main.py` | FastAPI lifespan, ingress redaction call, SSE endpoint, history and findings endpoints, static UI. | Endpoint hardening, SSE mapping, observability. |
 | `index.html` | Self-contained split-pane Triage Console consuming the POST SSE stream. | UI ergonomics, trace inspection, governance badges. |
 
 ### 2.1 Change Coupling Matrix
@@ -50,7 +50,7 @@ Flat-file layout. One responsibility per file. Do not add directories or new top
 | An SSE event name or field | `main.py`, `middleware.py`, `index.html` parser and renderer, Section 5.3 |
 | A redaction pattern or IP rule | `middleware.py` canary fixtures, Section 4.3, Gate 4 |
 | `schema.sql` | `state_store.py` writers, Gate 2 expected table list |
-| Qdrant collection schema or embedding model | `knowledge_base.py` bootstrap validation, `EMBEDDING_DIMENSIONS`, Gate 5; note that existing volumes require `docker compose down -v` or a documented migration |
+| Qdrant collection schema or embedding model | `knowledge_base.py` bootstrap validation, Dockerfile model pre-download step, Gate 5; a model with a different vector size needs a new `QDRANT_COLLECTION_NAME`, `docker compose down -v`, or a documented migration |
 | A tool in `tools.py` | Read-only review (Section 4.6), tool limits in `agent.py`, system prompt tool descriptions, `citations` parser if output shape changes |
 | `requirements.txt` | `Dockerfile` offline wheel cache step; re-verify APIs used by changed packages |
 
@@ -63,7 +63,7 @@ Flat-file layout. One responsibility per file. Do not add directories or new top
 All images use pinned tags. Never use `latest`.
 
 - **`postgres`:** `postgres:17` (no pgvector image). Named volume. Health check: `pg_isready -U $POSTGRES_USER -d $POSTGRES_DB`.
-- **`qdrant`:** `qdrant/qdrant`, pinned tag `>= v1.15.2` (required for server-side BM25 inference, Section 4.4). REST `6333`, gRPC `6334`, internal network only. Named volume on `/qdrant/storage`. The image has no `curl` or `wget`; probe `/readyz` with bash TCP redirection:
+- **`qdrant`:** `qdrant/qdrant`, pinned tag. REST `6333`, gRPC `6334`, internal network only. Named volume on `/qdrant/storage`. The image has no `curl` or `wget`; probe `/readyz` with bash TCP redirection:
   ```yaml
   healthcheck:
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
@@ -76,7 +76,7 @@ All images use pinned tags. Never use `latest`.
 
 | Variable | Required | Default / Example | Notes |
 | :--- | :--- | :--- | :--- |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Yes | placeholders | Passed to `postgres`; password is `SecretStr` in `config.py`. |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Yes | placeholders | Configure the `postgres` container only; the agent reads `POSTGRES_DSN`. |
 | `POSTGRES_DSN` | Yes | `postgresql://USER:PASS@postgres:5432/DB` | Host must be `postgres`, never `localhost`. |
 | `QDRANT_URL` | Yes | `http://qdrant:6333` | Host must be `qdrant`. |
 | `QDRANT_API_KEY` | No | unset | `SecretStr`. |
@@ -88,23 +88,25 @@ All images use pinned tags. Never use `latest`.
 | `OPENROUTER_DATA_COLLECTION` | No | `deny` | Sent as `provider.data_collection`. |
 | `OPENROUTER_REQUIRE_ZDR` | No | `false` | Sent as `provider.zdr`; `true` in strict enterprise environments. |
 | `LLM_MODEL_NAME` | Yes | `qwen/qwen3-32b` | Must support tool calling. |
-| `EMBEDDING_MODEL_NAME` | Yes | `baai/bge-m3` | |
-| `EMBEDDING_DIMENSIONS` | Yes | `1024` | Must equal the Qdrant `dense` vector size. |
-| `LLM_BASE_URL` / `EMBEDDING_BASE_URL` | No | unset | Air-gapped overrides (vLLM, Infinity). |
-| `LLM_API_KEY` / `EMBEDDING_API_KEY` | No | unset | Keys for air-gapped servers; fall back to `OPENROUTER_API_KEY` when unset. `SecretStr`. |
+| `EMBEDDING_MODEL_NAME` | Yes | `BAAI/bge-small-en-v1.5` | FastEmbed dense model. Also the Docker build arg; build and runtime values must match. Vector size is derived from the model. |
+| `FASTEMBED_CACHE_DIR` | No | `/opt/fastembed_cache` | Set in the Dockerfile; baked model cache. |
+| `FASTEMBED_LOCAL_FILES_ONLY` | No | `true` | Load models from the cache only; startup fails if the model was not baked. |
+| `LLM_BASE_URL` | No | unset | Air-gapped chat override (vLLM, llama.cpp). |
+| `LLM_API_KEY` | No | unset | Key for an air-gapped server; falls back to `OPENROUTER_API_KEY` when unset. `SecretStr`. |
 | `MAX_ALERT_CHARS` | No | `20000` | Ingress size ceiling; larger requests return `413`. |
 | `MAX_TOOL_OUTPUT_CHARS` | No | `12000` | Head/tail truncation threshold per tool output. |
 | `MODEL_CALL_RUN_LIMIT` | No | `15` | `ModelCallLimitMiddleware` run limit. |
 | `TOOL_CALL_RUN_LIMIT` | No | `20` | `ToolCallLimitMiddleware` run limit. |
-| `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` | Air-gapped | `1` | |
-| `TIKTOKEN_CACHE_DIR` | Air-gapped | path in image | Pre-bundled BPE files; baked at build or mounted read-only. |
+| `SUMMARIZATION_TRIGGER_TOKENS` | No | `16000` | Approximate thread size that triggers summarization. |
+| `SUMMARIZATION_KEEP_TOKENS` | No | `6000` | Approximate recent context kept verbatim; must be lower than the trigger. |
+| `MAX_FINDING_CHARS` | No | `2000` | Per-field budget for findings written to memory. |
 | `LANGGRAPH_STRICT_MSGPACK` | Yes | `true` | Restricts checkpoint deserialization to safe types. Custom state types must be registered explicitly via `allowed_msgpack_modules`. |
 
 ### 3.3 Configuration Rules
 
 - `config.py` is the only module that reads environment variables. All other modules import the settings object.
 - Never hardcode credentials, URLs, or model slugs in source files, the Dockerfile, or `docker-compose.yml`.
-- **Base URL precedence:** effective LLM URL is `LLM_BASE_URL` if set, otherwise `OPENROUTER_BASE_URL`; the same rule applies to embeddings. OpenRouter-specific request fields (`provider` object) are sent only when the effective host is `openrouter.ai`.
+- **Base URL precedence:** effective LLM URL is `LLM_BASE_URL` if set, otherwise `OPENROUTER_BASE_URL`. OpenRouter-specific request fields (`provider` object) are sent only when the effective host is `openrouter.ai`.
 - **Fail fast at startup** with a clear, secret-free error on: missing required variables, `localhost` hosts in container DSNs/URLs, or Neo4j variables missing while `GRAPH_RAG_ENABLED=true`.
 - `SecretStr` values must never appear in logs, `repr`, exception messages, or SSE payloads.
 
@@ -116,7 +118,7 @@ Violating any invariant is a defect and must be rejected during self-review.
 
 ### 4.1 Storage Boundary
 
-- **PostgreSQL** holds only: LangGraph checkpoint tables (`AsyncPostgresSaver`), store tables (`AsyncPostgresStore`), and `redaction_audit_log`.
+- **PostgreSQL** holds only: LangGraph checkpoint tables (`AsyncPostgresSaver`), store tables (`AsyncPostgresStore`, long-term findings memory under namespace `("incident_findings", <service_name>)`), and `redaction_audit_log`.
 - Initialize `AsyncPostgresStore` **without an `index` configuration**. Index configuration enables semantic store search, which requires pgvector and violates this boundary.
 - **Qdrant / Neo4j** hold only RAG knowledge: post-mortem vectors and payloads, and service-dependency/entity graphs.
 - Never store checkpoints, raw transcripts, chat history, or audit records in Qdrant or Neo4j. Never store RAG corpora in PostgreSQL.
@@ -126,7 +128,8 @@ Violating any invariant is a defect and must be rejected during self-review.
 
 - Build the agent only with `create_agent` from `langchain.agents`. Enforce runtime policy only through `AgentMiddleware` subclasses or `langchain.agents.middleware` decorators. `AgentExecutor` and `create_react_agent` are prohibited.
 - The agent runs via `astream`; every custom middleware hook must be async (`abefore_model`, `awrap_tool_call`, and so on).
-- **Middleware order** in `agent.py`: `IncidentGovernanceMiddleware` first (outermost wrapper, so every tool output, including limit-error messages, passes through redaction), then `ModelCallLimitMiddleware(run_limit=MODEL_CALL_RUN_LIMIT)`, then `ToolCallLimitMiddleware(run_limit=TOOL_CALL_RUN_LIMIT)`.
+- **Middleware order** in `agent.py`: `IncidentGovernanceMiddleware` first (outermost `wrap_tool_call`, so every executed tool output passes through redaction; the limit-exceeded messages `ToolCallLimitMiddleware` injects are fixed library text), then `ModelCallLimitMiddleware(run_limit=MODEL_CALL_RUN_LIMIT)`, then `ToolCallLimitMiddleware(run_limit=TOOL_CALL_RUN_LIMIT)`, then `IncidentSummarizationMiddleware` last, so limit checks can end a run before a summary call is made.
+- **Summarization:** the summary replaces older messages in state; it is redacted and audited before it enters state, and the summary model call is never streamed as tokens.
 - Pass an explicit `recursion_limit` in the run config as a backstop.
 - Middleware must not mutate instance attributes across invocations; per-run counters live in graph state.
 
@@ -141,29 +144,28 @@ Governance is enforced in application code only. System prompts may shape invest
 - **Placeholders** are typed (`[REDACTED:JWT]`, `[REDACTED:EMAIL]`, `[REDACTED:PUBLIC_IP]`) and must not themselves match any pattern. Redaction is idempotent.
 - **Order:** redact first, then truncate. Truncating first can split a secret and defeat pattern matching.
 - **Truncation:** outputs above `MAX_TOOL_OUTPUT_CHARS` keep a head and tail slice joined by `[TRUNCATED: N chars]`.
-- **Audit:** every redaction or truncation event is written to `redaction_audit_log` (thread ID, stage `ingress` or `tool_output`, tool name, per-type counts, truncated flag, original and final lengths, timestamp) and emitted as a `governance_redaction` SSE event via the LangGraph custom stream writer. Never persist or emit raw matched values or reversible hashes of them.
+- **Audit:** every redaction or truncation event is written to `redaction_audit_log` (thread ID, stage `ingress`, `tool_output`, `summary`, or `memory_write`, tool name, per-type counts, truncated flag, original and final lengths, timestamp) and emitted as a `governance_redaction` SSE event via the LangGraph custom stream writer. Never persist or emit raw matched values or reversible hashes of them.
 - **Fail closed:** if an audit write fails, abort the run and emit an `error` event. Never continue silently.
 
 ### 4.4 Knowledge Base and Retrieval
 
-- Collection `incident_postmortems` defines a named `dense` vector (`Distance.COSINE`, size `EMBEDDING_DIMENSIONS`) and a named `sparse` vector with `modifier=IDF`, plus keyword payload indexes on `service_name` and `severity`.
-- **Sparse vectors** are produced by Qdrant server-side BM25 inference (`models.Document(text=..., model="qdrant/bm25")`) at both upsert and query time. This avoids downloading tokenizer models at runtime. BM25 defaults to English stemming and stopwords; configure text processing explicitly if the corpus is not English.
+- Collection `incident_postmortems` defines a named `dense` vector (`Distance.COSINE`, size of the `EMBEDDING_MODEL_NAME` model) and a named `sparse` vector with `modifier=IDF`, plus keyword payload indexes on `service_name` and `severity`.
+- **Embeddings** are computed locally with FastEmbed, off the event loop (`asyncio.to_thread`): the dense model from `EMBEDDING_MODEL_NAME` and the sparse `Qdrant/bm25` model, at both upsert and query time. Models are baked into the image at build time and loaded with `local_files_only`. BM25 uses English stemming and stopwords.
 - **Bootstrap:** if the collection exists, validate its vector config against settings and fail fast on mismatch. Never delete or recreate a collection automatically.
 - **Seeding:** point IDs are `uuid5` of a fixed namespace and `incident_id`, so restarts upsert in place and never duplicate.
 - **Retrieval:** Universal Query API with `prefetch` over the dense and sparse legs fused by `Fusion.RRF`. When a `service_name` or `severity` filter is supplied, apply the same typed `Filter` to every prefetch leg.
 - RRF scores are rank-derived and not comparable across queries. Present them as ordering only, never as confidence.
-- **Dimension check:** raise an explicit error when any returned embedding length differs from `EMBEDDING_DIMENSIONS`. Never pad or truncate.
+- **Dimension check:** raise an explicit error when any embedding length differs from the model's declared size. Never pad or truncate.
 
-### 4.5 Model and Embedding Routing
+### 4.5 Model Routing
 
 - OpenRouter LLM requests include `provider: {require_parameters: true, data_collection: OPENROUTER_DATA_COLLECTION, zdr: OPENROUTER_REQUIRE_ZDR}` so tool-calling requests never route to providers that ignore tool parameters.
-- Embedding URLs are built by normalizing the base URL to a trailing slash and joining the relative path `embeddings`. Never join with a leading slash, which can drop `/api/v1`.
-- Sort returned embedding batch items by `index` before pairing them with source documents.
-- Embedding and LLM HTTP calls use bounded retries with backoff on `429` and `5xx` only, and explicit timeouts.
+- LLM HTTP calls use the client's bounded retries and an explicit timeout.
 
 ### 4.6 Tool Surface
 
-- Every tool in `tools.py` is read-only and idempotent: same inputs, same outputs, no side effects on any external system.
+- Every forensic tool in `tools.py` is read-only and idempotent: same inputs, same outputs, no side effects on any external system.
+- The findings-memory tools write only to the agent's own `AsyncPostgresStore`. `record_incident_finding` is idempotent per (thread, service): it overwrites one deterministic key. Values are redacted and budgeted, and any redaction is audited (stage `memory_write`) before the write. Recalled findings are labelled as unverified hypotheses.
 - Tools accept typed, validated arguments (Pydantic or typed signatures) and return structured, serializable output.
 - Any capability that could mutate external state belongs in a separate module behind human-in-the-loop approval, and requires explicit approval to add.
 
@@ -192,6 +194,7 @@ Any backend change to endpoints or events must keep `index.html` synchronized in
 - **GET `/healthz`:** Returns `200` only when the PostgreSQL pool answers a query, Qdrant is reachable, and the collection exists (plus Neo4j when graph RAG is enabled). Otherwise `503` with a secret-free reason.
 - **POST `/api/v1/triage/stream`:** Body `{thread_id, alert_text}`. `thread_id` must match `^[A-Za-z0-9_-]{1,64}$` (`422` otherwise); `alert_text` above `MAX_ALERT_CHARS` returns `413`. A second concurrent run on the same `thread_id` returns `409`. Returns an sse-starlette `EventSourceResponse`. On client disconnect, cancel the agent run; leave no orphaned tasks.
 - **GET `/api/v1/threads/{thread_id}/history`:** Reads checkpoints from PostgreSQL and returns turn summaries ordered oldest to newest. Unknown thread returns `404`.
+- **GET `/api/v1/services/{service_name}/findings`:** Returns stored findings for a service, newest first. `service_name` must match `^[a-z0-9][a-z0-9-]{0,63}$` (`422` otherwise); `limit` 1-50.
 
 ### 5.2 Wire Format
 
@@ -208,7 +211,8 @@ Any backend change to endpoints or events must keep `index.html` synchronized in
 | `tool_start` | `updates` stream mode (AI message tool calls) | `tool_call_id`, `tool_name`, `args` |
 | `tool_end` | `updates` stream mode (tool messages) | `tool_call_id`, `tool_name`, `output_preview` |
 | `citations` | Post-mortem tool output parser | `matches[]`: `incident_id`, `severity`, `rrf_score`, `root_cause`, `remediation` |
-| `governance_redaction` | `custom` stream mode (middleware writer) | `type`, `stage`, `tool_name`, `redaction_counts`, `truncated` |
+| `governance_redaction` | `custom` stream mode (middleware and memory-tool writer) | `type`, `stage` (`ingress`, `tool_output`, `summary`, `memory_write`), `tool_name`, `redaction_counts`, `truncated` |
+| `context_summarized` | `custom` stream mode (summarization middleware) | `summarized_messages`, `kept_messages` |
 | `done` | Stream terminator | `thread_id` |
 | `error` | Exception handler | `message` (generic and redacted; no stack traces) |
 
@@ -216,7 +220,7 @@ Any backend change to endpoints or events must keep `index.html` synchronized in
 
 ## 6. Engineering and Style Standards
 
-- **Typing:** Explicit Python 3.10+ annotations on every function, parameter, and return value. `Any` only where a framework base signature requires it.
+- **Typing:** Explicit Python 3.12+ annotations on every function, parameter, and return value. `Any` only where a framework base signature requires it.
 - **Async purity:** Async clients throughout (`psycopg` async pool, `AsyncQdrantClient`, async Neo4j driver, `httpx.AsyncClient`). No blocking I/O in routes, middleware, or tools. Shared clients are created once in the lifespan and closed on shutdown.
 - **Query security:** Parameterized placeholders for all SQL and Cypher. Typed Qdrant `Filter` / `FieldCondition` models for metadata filtering. Never interpolate user or tool input into query strings.
 - **Logging:** Structured logs with thread ID and event type. Never log raw alert text, raw tool output, or secrets; log lengths and redaction counts instead.

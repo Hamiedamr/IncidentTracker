@@ -3,10 +3,10 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 import logging
 from pathlib import Path
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 import orjson
-from fastapi import FastAPI, HTTPException, Path as FastAPIPath, Request
+from fastapi import FastAPI, HTTPException, Path as FastAPIPath, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.graph.state import CompiledStateGraph
@@ -22,7 +22,7 @@ from middleware import (
     redact_text,
     verify_redaction_canaries,
 )
-from state_store import StateStore
+from state_store import SERVICE_NAME_PATTERN, StateStore, search_service_findings
 from tools import parse_citations_from_tool_output
 
 logging.basicConfig(
@@ -110,7 +110,12 @@ app = FastAPI(
 
 @app.get("/", response_model=None)
 async def serve_console() -> FileResponse:
-    return FileResponse(_INDEX_PATH, media_type="text/html; charset=utf-8")
+    # no-cache makes the browser revalidate (ETag) on every load, so UI changes show up after a deploy.
+    return FileResponse(
+        _INDEX_PATH,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/healthz")
@@ -139,12 +144,24 @@ async def healthz(request: Request) -> JSONResponse:
 async def get_thread_history(
     thread_id: Annotated[str, FastAPIPath(pattern=_THREAD_ID_PATTERN)],
     request: Request,
+    scope: Literal["latest", "all"] = "latest",
 ) -> dict[str, Any]:
     state_store: StateStore = request.state.state_store
-    turns = await state_store.get_thread_history(thread_id)
-    if turns is None:
+    history = await state_store.get_thread_history(thread_id, scope=scope)
+    if history is None:
         raise HTTPException(status_code=404, detail="Thread not found.")
-    return {"thread_id": thread_id, "turns": turns}
+    return {"thread_id": thread_id, **history}
+
+
+@app.get("/api/v1/services/{service_name}/findings")
+async def get_service_findings(
+    service_name: Annotated[str, FastAPIPath(pattern=SERVICE_NAME_PATTERN)],
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> dict[str, Any]:
+    state_store: StateStore = request.state.state_store
+    findings = await search_service_findings(state_store.store, service_name, limit=limit)
+    return {"service_name": service_name, "findings": findings}
 
 
 @app.post("/api/v1/triage/stream")
@@ -209,6 +226,8 @@ async def stream_triage(
 
     async def event_generator() -> AsyncIterator[ServerSentEvent]:
         started_tool_calls: set[str] = set()
+        # Summarization re-emits kept messages in its state update; report each tool once.
+        ended_tool_calls: set[str] = set()
         terminal_emitted = False
         try:
             if ingress_result.changed:
@@ -274,6 +293,9 @@ async def stream_triage(
                                     elif isinstance(msg, ToolMessage):
                                         tc_id = str(msg.tool_call_id or "")
                                         tc_name = str(msg.name or "unknown")
+                                        if tc_id in ended_tool_calls:
+                                            continue
+                                        ended_tool_calls.add(tc_id)
                                         if tc_id not in started_tool_calls:
                                             started_tool_calls.add(tc_id)
                                             yield _sse_event(
@@ -322,6 +344,20 @@ async def stream_triage(
                                         "redaction_counts", {}
                                     ),
                                     "truncated": bool(custom_data.get("truncated", False)),
+                                },
+                            )
+
+                        case {
+                            "type": "custom",
+                            "data": {"type": "context_summarized"} as custom_data,
+                        }:
+                            yield _sse_event(
+                                "context_summarized",
+                                {
+                                    "summarized_messages": int(
+                                        custom_data.get("summarized_messages", 0)
+                                    ),
+                                    "kept_messages": int(custom_data.get("kept_messages", 0)),
                                 },
                             )
 
